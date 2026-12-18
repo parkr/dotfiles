@@ -2479,6 +2479,7 @@ def scan_filesystem(
                             safety="review",
                             detail="Sparsebundle or Time Machine backup bundle on external volume.",
                             inspect_command=f"ls -lh '{norm_epath}'",
+                            cleanup_command=None,
                         )
                         matched_acc = WatchedAcc(spec=dyn_spec)
                         watched_accs[norm_epath] = matched_acc
@@ -3901,8 +3902,8 @@ def format_text(report: ReportDict, use_color: bool) -> str:
             lines.append(
                 f"  {g['reclaimable_human']} reclaimable ({g['count']}x {g['file_size_human']}, sha256:{g['sha256'][:12]})"
             )
-            for p in g["paths"]:
-                lines.append(f"    - {p}")
+            for dup_path in g["paths"]:
+                lines.append(f"    - {dup_path}")
         lines.append("")
 
     issues = report["access_issues"]
@@ -4143,8 +4144,8 @@ def format_ai(report: ReportDict) -> str:
             lines.append(
                 f"- **{g['reclaimable_human']} reclaimable** ({g['count']} copies x {g['file_size_human']}, `sha256:{g['sha256'][:16]}`):"
             )
-            for p in g["paths"]:
-                lines.append(f"  - `{p}`")
+            for dup_path in g["paths"]:
+                lines.append(f"  - `{dup_path}`")
         lines.append("")
 
     lines.append("## Visibility Gaps & Caveats")

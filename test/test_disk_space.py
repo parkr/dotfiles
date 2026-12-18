@@ -161,7 +161,7 @@ class DiskSpaceTests(unittest.TestCase):
             self.assertEqual(demo_node["children"], [])
         finally:
             if not is_root and locked_dir.exists():
-                os.chmod(locked_dir, 0o755)
+                os.chmod(locked_dir, 0o700)
 
     def test_build_artifact_detection_and_staleness(self) -> None:
         root = self.tmpdir / "projects"
@@ -662,8 +662,16 @@ class DiskSpaceTests(unittest.TestCase):
         sparse_file = home / "VM" / "disk.raw"
         sparse_file.parent.mkdir(parents=True, exist_ok=True)
         with open(sparse_file, "wb") as fh:
-            fh.truncate(5_000_000)
+            fh.seek(10_000_000)
             fh.write(b"X" * 16384)
+        sparse_st = os.stat(sparse_file)
+        sparse_blocks: Any = getattr(sparse_st, "st_blocks", None)
+        sparse_alloc = (
+            int(sparse_blocks) * 512
+            if isinstance(sparse_blocks, int)
+            else int(sparse_st.st_size)
+        )
+        expected_sparse = sparse_alloc < int(sparse_st.st_size * 0.85)
 
         write_sized_file(home / "Movies" / "RawFootage" / "take1.mp4", 65536)
 
@@ -676,6 +684,7 @@ class DiskSpaceTests(unittest.TestCase):
         self.assertEqual(scan.dataless_logical_bytes, 10_000_000)
         sparse_entries = [f for f in scan.largest_files if f["path"] == str(sparse_file)]
         self.assertEqual(len(sparse_entries), 1)
+        self.assertTrue(expected_sparse)
         self.assertTrue(sparse_entries[0]["is_sparse"])
 
         report = ds.build_report(target, cfg, scan, 0.1)
@@ -692,7 +701,7 @@ class DiskSpaceTests(unittest.TestCase):
         vols = ds.list_volumes(run_system_checks=False)
         for fmt in ("text", "json", "ai"):
             rendered = ds.format_volumes_list(vols, fmt, False)
-            self.assertTrue(len(rendered) > 0)
+            self.assertGreater(len(rendered), 0)
 
 
 if __name__ == "__main__":
