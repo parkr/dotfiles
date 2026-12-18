@@ -679,8 +679,6 @@ class DiskSpaceTests(unittest.TestCase):
         self.assertTrue(ds.is_sparse_allocation(100_000, 84_999))
         self.assertFalse(ds.is_sparse_allocation(100_000, 85_000))
 
-        write_sized_file(home / "Movies" / "RawFootage" / "take1.mp4", 65536)
-
         target = ds.resolve_target(str(home), run_system_checks=False, is_darwin=True)
         cfg = make_config(min_dir_bytes=4096, min_file_bytes=4096, no_dupes=True)
         watched = ds.build_watched_specs(target, home_dir=str(home))
@@ -694,15 +692,27 @@ class DiskSpaceTests(unittest.TestCase):
         if sys.platform.startswith("linux"):
             self.assertTrue(expected_sparse)
 
-        report = ds.build_report(target, cfg, scan, 0.1)
+        hotspot_home = self.tmpdir / "hotspot_home"
+        write_sized_file(hotspot_home / "Movies" / "RawFootage" / "take1.mp4", 65536)
+        hotspot_target = ds.resolve_target(
+            str(hotspot_home), run_system_checks=False, is_darwin=True
+        )
+        hotspot_watched = ds.build_watched_specs(
+            hotspot_target, home_dir=str(hotspot_home)
+        )
+        hotspot_scan = ds.scan_filesystem(hotspot_target, cfg, hotspot_watched)
+        report = ds.build_report(hotspot_target, cfg, hotspot_scan, 0.1)
         hotspots = report["ai_analysis_hints"]["unclassified_hotspots"]
         hotspot_paths = {h["path"] for h in hotspots}
         self.assertTrue(
-            any(p.startswith(str(home / "Movies")) for p in hotspot_paths),
+            any(p.startswith(str(hotspot_home / "Movies")) for p in hotspot_paths),
             f"Expected Movies hotspot in {hotspot_paths}",
         )
         self.assertTrue(
-            any("Movies" in cmd for cmd in report["ai_analysis_hints"]["recommended_follow_ups"])
+            any(
+                "Movies" in cmd
+                for cmd in report["ai_analysis_hints"]["recommended_follow_ups"]
+            )
         )
 
         vols = ds.list_volumes(run_system_checks=False)
