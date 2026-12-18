@@ -1002,7 +1002,9 @@ func buildReport(
 			}
 		} else {
 			if vol, ok := findEnclosingVolume(target.ScanPath, listVolumes(false, target.VolumesDir)); ok {
-				fsType = vol.Filesystem
+				if vol.Filesystem != "" && vol.Filesystem != "unknown" {
+					fsType = vol.Filesystem
+				}
 				deviceNode = vol.Device
 				if target.Kind != "directory" {
 					volName = vol.Name

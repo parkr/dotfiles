@@ -1516,8 +1516,9 @@ func TestSubtreeScanPreservesWatchesAndExclusions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cloudScan := scanFilesystem(cloudTarget, cfgDupe, buildWatchedSpecs(cloudTarget, home), home, time.Now())
-	cloudRep := buildReport(cloudTarget, cfgDupe, cloudScan, home, 0.1, time.Now())
+	otherHome := filepath.Join(tmp, "otherhome")
+	cloudScan := scanFilesystem(cloudTarget, cfgDupe, buildWatchedSpecs(cloudTarget, otherHome), otherHome, time.Now())
+	cloudRep := buildReport(cloudTarget, cfgDupe, cloudScan, otherHome, 0.1, time.Now())
 	if cloudScan.datalessFilesCount != 1 {
 		t.Errorf("expected 1 dataless file excluded in cloud subtree scan, got %d", cloudScan.datalessFilesCount)
 	}
