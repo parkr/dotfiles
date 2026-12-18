@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname "$self")/$link" ;;
+  esac
+done
+
+root="$(cd -P "$(dirname "$self")/.." && pwd -P)"
+src="$root/cmd/disk-space"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles"
+bin="$cache_dir/disk-space"
+
+needs_build=0
+if [ ! -x "$bin" ]; then
+  needs_build=1
+else
+  for f in "$src"/go.mod "$src"/*.go; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *_test.go) continue ;;
+    esac
+    if [ "$f" -nt "$bin" ]; then
+      needs_build=1
+      break
+    fi
+  done
+fi
+
+if [ "$needs_build" -eq 1 ]; then
+  if ! command -v go >/dev/null 2>&1; then
+    echo "error: go toolchain is required to build $src" >&2
+    exit 1
+  fi
+  mkdir -p "$cache_dir"
+  tmp="$(mktemp "${bin}.XXXXXX")"
+  if ! (cd "$src" && go build -o "$tmp" .); then
+    rm -f "$tmp"
+    exit 1
+  fi
+  mv -f "$tmp" "$bin"
+fi
+
+exec "$bin" "$@"

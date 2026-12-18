@@ -1,0 +1,54 @@
+name: "Test"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: cmd/disk-space/go.mod
+
+      - name: Run go vet
+        working-directory: cmd/disk-space
+        run: go vet ./...
+
+      - name: Run go test -race
+        working-directory: cmd/disk-space
+        run: go test -race -v ./...
+
+      - name: Smoke test bin/disk-space
+        run: |
+          bin/disk-space --help >/dev/null
+          bin/disk-space --list --format json >/dev/null
+
+      - name: Run shellcheck on bin/disk-space
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck bin/disk-space
+
+      - name: Cross-compile check for macOS arm64
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: cmd/disk-space
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: go build ./...
