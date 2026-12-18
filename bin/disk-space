@@ -1,0 +1,4395 @@
+#!/usr/bin/env python3
+"""Usage: disk-space [TARGET] [OPTIONS]
+
+Analyze disk space usage and cleanup optimizations on macOS (Macintosh HD or
+any /Volumes/* mounted disk), Linux mounts, or arbitrary directories, producing
+human-readable reports as well as AI-ingestible JSON and Markdown outputs for
+claude or agy.
+
+Examples:
+  disk-space                          # Analyze Macintosh HD (/)
+  disk-space --list                   # List mounted volumes
+  disk-space "Backup Drive"           # Analyze /Volumes/Backup Drive
+  disk-space /Volumes/External        # Analyze an external volume
+  disk-space ~ --format ai            # AI-ready Markdown report for $HOME
+  disk-space --format json -o out.json
+
+Type-check with: mypy --strict --scripts-are-modules bin/disk-space
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import datetime
+import hashlib
+import heapq
+import json
+import os
+import platform
+import plistlib
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable, NoReturn, Optional, TypedDict, Union
+
+SCHEMA_VERSION = "1.0"
+
+# macOS BSD file flag indicating an APFS dataless / cloud-evicted file.
+SF_DATALESS = 0x40000000
+
+# macOS bundle directory suffixes counted in full internally, shown as a leaf
+# unit in the space tree so app internals don't clutter directory breakdowns.
+PACKAGE_SUFFIXES = (
+    ".app",
+    ".photoslibrary",
+    ".sparsebundle",
+    ".backupbundle",
+    ".vmwarevm",
+    ".utm",
+    ".fcpbundle",
+    ".logicx",
+    ".xcarchive",
+    ".band",
+)
+
+CLOUD_ROOT_SUFFIXES = (
+    os.path.join("Library", "CloudStorage"),
+    os.path.join("Library", "Mobile Documents"),
+)
+
+INSTALLER_EXTENSIONS = (".dmg", ".pkg", ".iso", ".mpkg")
+
+EXTENSION_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "video": (
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".webm",
+        ".m4v",
+        ".flv",
+        ".wmv",
+        ".ts",
+        ".m2ts",
+        ".mts",
+        ".prores",
+    ),
+    "disk_images": (".dmg", ".iso", ".img", ".pkg", ".mpkg", ".cdr", ".toast"),
+    "archives": (
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".tbz2",
+        ".xz",
+        ".txz",
+        ".zst",
+        ".7z",
+        ".rar",
+        ".lz4",
+        ".cab",
+    ),
+    "vm_containers": (
+        ".vmdk",
+        ".vdi",
+        ".qcow2",
+        ".vhd",
+        ".vhdx",
+        ".raw",
+        ".sparseimage",
+        ".ova",
+        ".ovf",
+        ".box",
+    ),
+    "ml_models": (
+        ".safetensors",
+        ".gguf",
+        ".ggml",
+        ".bin",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".onnx",
+        ".mlmodel",
+        ".mlpackage",
+        ".weights",
+        ".h5",
+        ".pb",
+    ),
+    "photos_images": (
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".heic",
+        ".heif",
+        ".cr2",
+        ".cr3",
+        ".nef",
+        ".arw",
+        ".dng",
+        ".tiff",
+        ".tif",
+        ".webp",
+        ".gif",
+        ".psd",
+        ".psb",
+        ".svg",
+        ".avif",
+    ),
+    "audio": (
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".aac",
+        ".m4a",
+        ".aiff",
+        ".aif",
+        ".ogg",
+        ".opus",
+        ".wma",
+        ".alac",
+    ),
+    "databases": (
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".db-wal",
+        ".sql",
+        ".dump",
+        ".bak",
+        ".mdb",
+        ".accdb",
+        ".parquet",
+        ".duckdb",
+        ".rdb",
+    ),
+    "logs": (".log", ".crash", ".ips", ".diag", ".spin", ".hang", ".trace"),
+    "code_text": (
+        ".py",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".go",
+        ".rs",
+        ".rb",
+        ".java",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".swift",
+        ".kt",
+        ".sh",
+        ".zsh",
+        ".bash",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".md",
+        ".txt",
+        ".csv",
+        ".html",
+        ".css",
+        ".scss",
+    ),
+}
+
+EXT_TO_CATEGORY: dict[str, str] = {
+    ext: cat for cat, exts in EXTENSION_CATEGORIES.items() for ext in exts
+}
+
+CATEGORY_ORDER = (
+    "video",
+    "disk_images",
+    "archives",
+    "vm_containers",
+    "ml_models",
+    "photos_images",
+    "audio",
+    "databases",
+    "logs",
+    "code_text",
+    "other",
+)
+
+AGE_BUCKETS: tuple[tuple[str, Optional[int], Optional[int]], ...] = (
+    ("lt_30d", None, 30),
+    ("30_to_90d", 30, 90),
+    ("90_to_365d", 90, 365),
+    ("1_to_2y", 365, 730),
+    ("gt_2y", 730, None),
+)
+
+AGE_BUCKET_LABELS: dict[str, str] = {
+    "lt_30d": "< 30 days",
+    "30_to_90d": "30-90 days",
+    "90_to_365d": "90-365 days",
+    "1_to_2y": "1-2 years",
+    "gt_2y": "> 2 years",
+}
+
+LINUX_DISK_FS_TYPES = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "btrfs",
+        "xfs",
+        "zfs",
+        "vfat",
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "fuseblk",
+        "apfs",
+        "hfsplus",
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+    }
+)
+
+SAFETY_ORDER: dict[str, int] = {"safe": 0, "review": 1, "caution": 2}
+
+
+# ---------------------------------------------------------------------------
+# Typed output schemas
+# ---------------------------------------------------------------------------
+
+
+class VolumeListing(TypedDict):
+    name: str
+    mount_point: str
+    stat_path: str
+    kind: str
+    filesystem: str
+    device: str
+    bus_protocol: str
+    internal: Optional[bool]
+    total_bytes: int
+    total_human: str
+    used_bytes: int
+    used_human: str
+    free_bytes: int
+    free_human: str
+    used_percent: float
+
+
+class ApfsVolumeInfo(TypedDict):
+    name: str
+    device_id: str
+    roles: list[str]
+    capacity_in_use_bytes: int
+    capacity_in_use_human: str
+
+
+class ApfsInfo(TypedDict):
+    container_ref: str
+    container_size_bytes: int
+    container_size_human: str
+    container_free_bytes: int
+    container_free_human: str
+    sibling_volumes_bytes: int
+    sibling_volumes_human: str
+    volumes: list[ApfsVolumeInfo]
+    snapshots: list[str]
+    time_machine_snapshots: list[str]
+    os_update_snapshots: list[str]
+
+
+class DockerRow(TypedDict):
+    type: str
+    total_count: str
+    active: str
+    size_str: str
+    size_bytes: int
+    reclaimable_str: str
+    reclaimable_bytes: int
+
+
+class VolumeSummary(TypedDict):
+    target_input: str
+    scan_path: str
+    stat_path: str
+    kind: str
+    name: str
+    filesystem: str
+    device: str
+    macos_version: Optional[str]
+    total_bytes: int
+    total_human: str
+    used_bytes: int
+    used_human: str
+    free_bytes: int
+    free_human: str
+    used_percent: float
+    purgeable_bytes: Optional[int]
+    purgeable_human: Optional[str]
+    scanned_allocated_bytes: int
+    scanned_allocated_human: str
+    scanned_logical_bytes: int
+    scanned_logical_human: str
+    files_scanned: int
+    dirs_scanned: int
+    symlinks_skipped: int
+    hardlinks_deduped: int
+    hardlink_saved_bytes: int
+    dataless_files_count: int
+    dataless_logical_bytes: int
+    dataless_logical_human: str
+    unaccounted_bytes: int
+    unaccounted_human: str
+    clone_or_compression_overlap_bytes: int
+    clone_or_compression_overlap_human: str
+    apfs: Optional[ApfsInfo]
+    docker: list[DockerRow]
+    excluded_system_paths: list[dict[str, Any]]
+
+
+class TreeNodeDict(TypedDict):
+    name: str
+    path: str
+    size_bytes: int
+    size_human: str
+    logical_bytes: int
+    percent_of_scanned: float
+    file_count: int
+    is_package: bool
+    unclassified: bool
+    other_bytes: int
+    other_human: str
+    other_count: int
+    children: list[TreeNodeDict]
+
+
+class CategoryStatDict(TypedDict):
+    category: str
+    allocated_bytes: int
+    allocated_human: str
+    logical_bytes: int
+    percent_of_scanned: float
+    file_count: int
+
+
+class AgeBucketDict(TypedDict):
+    bucket: str
+    label: str
+    allocated_bytes: int
+    allocated_human: str
+    percent_of_scanned: float
+    file_count: int
+
+
+class FileEntryDict(TypedDict):
+    path: str
+    allocated_bytes: int
+    allocated_human: str
+    logical_bytes: int
+    logical_human: str
+    mtime_iso: str
+    age_days: int
+    category: str
+    is_sparse: bool
+
+
+class OptimizationPathDict(TypedDict):
+    path: str
+    size_bytes: int
+    size_human: str
+    age_days: Optional[int]
+    stale: bool
+
+
+class OptimizationDict(TypedDict):
+    id: str
+    category: str
+    title: str
+    safety: str
+    reclaimable_bytes: int
+    reclaimable_human: str
+    exact_size_known: bool
+    item_count: int
+    detail: str
+    inspect_command: Optional[str]
+    cleanup_command: Optional[str]
+    paths: list[OptimizationPathDict]
+
+
+class DuplicateGroupDict(TypedDict):
+    sha256: str
+    file_size_bytes: int
+    file_size_human: str
+    reclaimable_bytes: int
+    reclaimable_human: str
+    count: int
+    paths: list[str]
+
+
+class AccessIssuesDict(TypedDict):
+    permission_denied_count: int
+    other_error_count: int
+    sample_paths: list[str]
+    system_notes: list[str]
+
+
+class AiHintsDict(TypedDict):
+    disk_pressure: str
+    reclaimable_by_safety: dict[str, dict[str, Union[int, str]]]
+    unclassified_hotspots: list[dict[str, Any]]
+    unaccounted_space_diagnosis: list[str]
+    recommended_follow_ups: list[str]
+
+
+class ReportDict(TypedDict):
+    schema_version: str
+    generated_at: str
+    hostname: str
+    os: str
+    scan_duration_seconds: float
+    scan_config: dict[str, Any]
+    volume: VolumeSummary
+    space_tree: TreeNodeDict
+    optimizations: list[OptimizationDict]
+    largest_files: list[FileEntryDict]
+    file_categories: list[CategoryStatDict]
+    age_distribution: list[AgeBucketDict]
+    duplicate_groups: list[DuplicateGroupDict]
+    access_issues: AccessIssuesDict
+    ai_analysis_hints: AiHintsDict
+
+
+# ---------------------------------------------------------------------------
+# Internal scan state dataclasses (Python 3.9 compatible)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TargetSpec:
+    raw_input: str
+    scan_path: str
+    stat_path: str
+    kind: str  # "boot" | "external" | "directory"
+    display_name: str
+    allowed_devs: set[int]
+    skip_paths: set[str]
+    is_darwin: bool
+    volumes_dir: str
+
+
+@dataclass
+class ScanConfig:
+    top_n: int
+    max_depth: int
+    min_dir_bytes: int
+    min_file_bytes: int
+    stale_days: int
+    stale_days_explicit: bool
+    dupe_min_bytes: int
+    no_dupes: bool
+    no_system_checks: bool
+    quiet: bool
+
+
+@dataclass
+class DirNode:
+    name: str
+    path: str
+    depth: int
+    is_package: bool = False
+    direct_allocated: int = 0
+    direct_logical: int = 0
+    direct_files: int = 0
+    total_allocated: int = 0
+    total_logical: int = 0
+    total_files: int = 0
+    children: dict[str, DirNode] = field(default_factory=dict)
+
+
+@dataclass
+class WatchedSpec:
+    key: str
+    opt_id: str
+    category: str
+    title: str
+    safety: str
+    detail: str
+    inspect_command: Optional[str]
+    cleanup_command: Optional[str]
+    parent_key: Optional[str] = None
+    is_cache_or_trash: bool = False
+    track_children: bool = False
+    informational_only: bool = False
+
+
+@dataclass
+class WatchedAcc:
+    spec: WatchedSpec
+    allocated_bytes: int = 0
+    logical_bytes: int = 0
+    file_count: int = 0
+    newest_mtime: float = 0.0
+    children: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class ArtifactAcc:
+    path: str
+    kind: str
+    allocated_bytes: int = 0
+    logical_bytes: int = 0
+    file_count: int = 0
+    newest_mtime: float = 0.0
+
+
+@dataclass
+class ScanResult:
+    root_node: DirNode
+    scanned_allocated_bytes: int
+    scanned_logical_bytes: int
+    files_scanned: int
+    dirs_scanned: int
+    symlinks_skipped: int
+    hardlinks_deduped: int
+    hardlink_saved_bytes: int
+    dataless_files_count: int
+    dataless_logical_bytes: int
+    category_stats: dict[str, list[int]]  # cat -> [alloc, logical, count]
+    age_stats: dict[str, list[int]]  # bucket -> [alloc, count]
+    largest_files: list[FileEntryDict]
+    installers: list[FileEntryDict]
+    stale_large_files: list[FileEntryDict]
+    watched_accs: dict[str, WatchedAcc]
+    artifact_accs: list[ArtifactAcc]
+    dupe_candidates: dict[int, list[tuple[str, int, float]]]
+    permission_denied_count: int
+    other_error_count: int
+    sample_error_paths: list[str]
+
+
+# ---------------------------------------------------------------------------
+# General utilities
+# ---------------------------------------------------------------------------
+
+
+def die(msg: str, code: int = 1) -> NoReturn:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format byte counts using 1000-based SI units (matching macOS Finder/Disk Utility)."""
+    sign = "-" if num_bytes < 0 else ""
+    value = float(abs(num_bytes))
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    idx = 0
+    while idx < len(units) - 1 and value >= 1000.0:
+        value /= 1000.0
+        idx += 1
+    if idx == 0:
+        return f"{sign}{int(value)} B"
+    rounded = round(value, 1)
+    if rounded >= 1000.0 and idx < len(units) - 1:
+        value /= 1000.0
+        idx += 1
+    return f"{sign}{value:.1f} {units[idx]}"
+
+
+def parse_human_size(text: str) -> int:
+    """Parse human-readable size strings such as '12.4GB' or '3.2GB (45%)' into bytes."""
+    cleaned = text.strip().split("(", 1)[0].strip()
+    if not cleaned:
+        return 0
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)?$", cleaned)
+    if not match:
+        return 0
+    number = float(match.group(1))
+    unit = (match.group(2) or "B").upper()
+    multipliers: dict[str, int] = {
+        "B": 1,
+        "K": 1000,
+        "KB": 1000,
+        "M": 1000**2,
+        "MB": 1000**2,
+        "G": 1000**3,
+        "GB": 1000**3,
+        "T": 1000**4,
+        "TB": 1000**4,
+        "P": 1000**5,
+        "PB": 1000**5,
+        "KIB": 1024,
+        "MIB": 1024**2,
+        "GIB": 1024**3,
+        "TIB": 1024**4,
+        "PIB": 1024**5,
+    }
+    mult = multipliers.get(unit, 1)
+    return int(number * mult)
+
+
+def is_within(path: str, root: str) -> bool:
+    """Return True if path is equal to or strictly inside root."""
+    norm_path = os.path.normpath(path)
+    norm_root = os.path.normpath(root)
+    if norm_path == norm_root:
+        return True
+    if norm_root == os.sep:
+        return norm_path.startswith(os.sep)
+    return norm_path.startswith(norm_root + os.sep)
+
+
+def classify_extension(filename: str) -> str:
+    lower = filename.lower()
+    if lower.endswith((".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")):
+        return "archives"
+    _, ext = os.path.splitext(lower)
+    return EXT_TO_CATEGORY.get(ext, "other")
+
+
+def is_cloud_root_dir(dir_path: str) -> bool:
+    norm = os.path.normpath(dir_path)
+    for suffix in CLOUD_ROOT_SUFFIXES:
+        marker = os.sep + suffix
+        if norm.endswith(marker):
+            return True
+    return False
+
+
+def format_age(mtime: float, now: float) -> tuple[str, int]:
+    if mtime <= 0:
+        return ("unknown", 0)
+    dt = datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc)
+    age_days = max(0, int((now - mtime) / 86400.0))
+    return (dt.strftime("%Y-%m-%d"), age_days)
+
+
+def age_bucket_for_days(age_days: int) -> str:
+    for key, low, high in AGE_BUCKETS:
+        if low is not None and age_days < low:
+            continue
+        if high is not None and age_days >= high:
+            continue
+        return key
+    return "gt_2y"
+
+
+# ---------------------------------------------------------------------------
+# macOS & container parsers (pure helpers + guarded subprocess callers)
+# ---------------------------------------------------------------------------
+
+
+def parse_diskutil_info_plist(data: bytes) -> dict[str, Any]:
+    parsed = plistlib.loads(data)
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+
+
+def parse_apfs_list_plist(
+    data: bytes, target_device_id: Optional[str], is_boot: bool
+) -> Optional[ApfsInfo]:
+    """Parse `diskutil apfs list -plist` output for the container holding target."""
+    parsed = plistlib.loads(data)
+    if not isinstance(parsed, dict):
+        return None
+    containers = parsed.get("Containers")
+    if not isinstance(containers, list):
+        return None
+
+    clean_dev = (target_device_id or "").replace("/dev/", "")
+    matched_container: Optional[dict[str, Any]] = None
+
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        vols = container.get("Volumes")
+        if not isinstance(vols, list):
+            continue
+        roles_in_container: set[str] = set()
+        for vol in vols:
+            if not isinstance(vol, dict):
+                continue
+            dev_id = str(vol.get("DeviceIdentifier") or "")
+            if clean_dev and dev_id == clean_dev:
+                matched_container = container
+                break
+            for role in vol.get("Roles") or []:
+                roles_in_container.add(str(role))
+        if matched_container is not None:
+            break
+        if is_boot and "Data" in roles_in_container and "System" in roles_in_container:
+            matched_container = container
+            break
+
+    if matched_container is None:
+        return None
+
+    raw_vols = matched_container.get("Volumes") or []
+    apfs_vols: list[ApfsVolumeInfo] = []
+    sibling_bytes = 0
+
+    for vol in raw_vols:
+        if not isinstance(vol, dict):
+            continue
+        dev_id = str(vol.get("DeviceIdentifier") or "")
+        name = str(vol.get("Name") or dev_id or "Untitled")
+        roles = [str(r) for r in (vol.get("Roles") or [])]
+        cap_in_use = int(vol.get("CapacityInUse") or 0)
+        apfs_vols.append(
+            {
+                "name": name,
+                "device_id": dev_id,
+                "roles": roles,
+                "capacity_in_use_bytes": cap_in_use,
+                "capacity_in_use_human": format_bytes(cap_in_use),
+            }
+        )
+        if is_boot:
+            is_scanned_vol = (
+                "System" in roles
+                or "Data" in roles
+                or (bool(clean_dev) and dev_id == clean_dev)
+            )
+        else:
+            is_scanned_vol = bool(clean_dev) and dev_id == clean_dev
+        if not is_scanned_vol:
+            sibling_bytes += cap_in_use
+
+    c_size = int(matched_container.get("CapacityCeiling") or 0)
+    c_free = int(matched_container.get("CapacityFree") or 0)
+    return {
+        "container_ref": str(matched_container.get("ContainerReference") or ""),
+        "container_size_bytes": c_size,
+        "container_size_human": format_bytes(c_size),
+        "container_free_bytes": c_free,
+        "container_free_human": format_bytes(c_free),
+        "sibling_volumes_bytes": sibling_bytes,
+        "sibling_volumes_human": format_bytes(sibling_bytes),
+        "volumes": apfs_vols,
+        "snapshots": [],
+        "time_machine_snapshots": [],
+        "os_update_snapshots": [],
+    }
+
+
+def parse_apfs_snapshots_plist(data: bytes) -> list[dict[str, Any]]:
+    parsed = plistlib.loads(data)
+    if not isinstance(parsed, dict):
+        return []
+    snaps = parsed.get("Snapshots")
+    if not isinstance(snaps, list):
+        return []
+    return [s for s in snaps if isinstance(s, dict)]
+
+
+def parse_tmutil_snapshots(output: str) -> list[str]:
+    names: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.endswith(":"):
+            continue
+        if line.startswith("com.apple.") or ".local" in line:
+            names.append(line)
+    return names
+
+
+def parse_docker_df_output(output: str) -> list[DockerRow]:
+    rows: list[DockerRow] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parsed = json.loads(line)
+        if not isinstance(parsed, dict):
+            continue
+        size_str = str(parsed.get("Size") or "0B")
+        reclaim_str = str(parsed.get("Reclaimable") or "0B")
+        rows.append(
+            {
+                "type": str(parsed.get("Type") or "Unknown"),
+                "total_count": str(parsed.get("TotalCount") or "0"),
+                "active": str(parsed.get("Active") or "0"),
+                "size_str": size_str,
+                "size_bytes": parse_human_size(size_str),
+                "reclaimable_str": reclaim_str,
+                "reclaimable_bytes": parse_human_size(reclaim_str),
+            }
+        )
+    return rows
+
+
+def collect_diskutil_info(
+    path: str, system_notes: list[str]
+) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            ["diskutil", "info", "-plist", path],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        system_notes.append(f"diskutil info skipped for {path}: {exc}")
+        return {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    try:
+        return parse_diskutil_info_plist(proc.stdout)
+    except (plistlib.InvalidFileException, ValueError) as exc:
+        system_notes.append(f"Failed parsing diskutil info for {path}: {exc}")
+        return {}
+
+
+def collect_apfs_info(
+    target: TargetSpec, device_id: str, system_notes: list[str]
+) -> Optional[ApfsInfo]:
+    try:
+        proc = subprocess.run(
+            ["diskutil", "apfs", "list", "-plist"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        system_notes.append(f"diskutil apfs list skipped: {exc}")
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    try:
+        apfs_info = parse_apfs_list_plist(
+            proc.stdout, device_id or None, target.kind == "boot"
+        )
+    except (plistlib.InvalidFileException, ValueError) as exc:
+        system_notes.append(f"Failed parsing APFS container info: {exc}")
+        return None
+    if apfs_info is None:
+        return None
+
+    all_snaps, tm_snaps, os_snaps = collect_snapshots(
+        target.stat_path, target.kind == "boot", system_notes
+    )
+    apfs_info["snapshots"] = all_snaps
+    apfs_info["time_machine_snapshots"] = tm_snaps
+    apfs_info["os_update_snapshots"] = os_snaps
+    return apfs_info
+
+
+def collect_snapshots(
+    stat_path: str, is_boot: bool, system_notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    seen: dict[str, None] = {}
+    try:
+        proc = subprocess.run(
+            ["diskutil", "apfs", "listSnapshots", "-plist", stat_path],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for item in parse_apfs_snapshots_plist(proc.stdout):
+                name = str(item.get("SnapshotName") or "")
+                if name:
+                    seen[name] = None
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError) as exc:
+        system_notes.append(f"diskutil listSnapshots skipped: {exc}")
+
+    if is_boot:
+        try:
+            tm_proc = subprocess.run(
+                ["tmutil", "listlocalsnapshots", "/"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if tm_proc.returncode == 0 and tm_proc.stdout:
+                for name in parse_tmutil_snapshots(tm_proc.stdout):
+                    seen[name] = None
+        except (OSError, subprocess.SubprocessError) as exc:
+            system_notes.append(f"tmutil listlocalsnapshots skipped: {exc}")
+
+    all_snaps = list(seen.keys())
+    tm_snaps = [s for s in all_snaps if s.startswith("com.apple.TimeMachine.")]
+    os_snaps = [s for s in all_snaps if s.startswith("com.apple.os.update-")]
+    return all_snaps, tm_snaps, os_snaps
+
+
+def collect_docker_info(system_notes: list[str]) -> list[DockerRow]:
+    try:
+        proc = subprocess.run(
+            ["docker", "system", "df", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        system_notes.append(f"docker system df unavailable: {exc}")
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    try:
+        return parse_docker_df_output(proc.stdout)
+    except (ValueError, json.JSONDecodeError) as exc:
+        system_notes.append(f"Failed parsing docker system df output: {exc}")
+        return []
+
+
+def collect_macos_version(system_notes: list[str]) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["sw_vers", "-productVersion"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        system_notes.append(f"sw_vers skipped: {exc}")
+    return None
+
+
+def _quick_dir_allocated(path: str) -> int:
+    """Measure allocated bytes under a small excluded system subtree without following symlinks."""
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            blocks: Optional[int] = getattr(st, "st_blocks", None)
+                            total += blocks * 512 if blocks is not None else st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            return total
+    return total
+
+
+def measure_excluded_system_paths(
+    target: TargetSpec, has_apfs_siblings: bool
+) -> list[dict[str, Any]]:
+    """Measure key macOS paths outside the boot walk boundaries without double-counting APFS siblings."""
+    if not target.is_darwin or target.kind != "boot":
+        return []
+    candidates = [
+        ("/System/Volumes/Data/.Spotlight-V100", "Spotlight Index (Data Volume)"),
+        ("/System/Volumes/Data/.Trashes", "Root/System Trashes (Data Volume)"),
+    ]
+    if not has_apfs_siblings:
+        candidates.append(("/System/Volumes/VM", "APFS VM / Swap Volume"))
+    results: list[dict[str, Any]] = []
+    for path, label in candidates:
+        if os.path.exists(path):
+            size_bytes = _quick_dir_allocated(path)
+            if size_bytes > 0:
+                results.append(
+                    {
+                        "path": path,
+                        "label": label,
+                        "allocated_bytes": size_bytes,
+                        "allocated_human": format_bytes(size_bytes),
+                    }
+                )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Volume discovery & target resolution
+# ---------------------------------------------------------------------------
+
+
+def _mount_point_for(path: str) -> str:
+    cur = os.path.abspath(path)
+    while cur != os.path.dirname(cur) and not os.path.ismount(cur):
+        cur = os.path.dirname(cur)
+    return cur
+
+
+def _statvfs_metrics(path: str) -> tuple[int, int, int]:
+    """Return (total_bytes, used_bytes, free_bytes) via os.statvfs."""
+    sv = os.statvfs(path)
+    total = sv.f_blocks * sv.f_frsize
+    free_user = sv.f_bavail * sv.f_frsize
+    used = max(0, (sv.f_blocks - sv.f_bfree) * sv.f_frsize)
+    return total, used, free_user
+
+
+def _decode_mount_escapes(text: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def parse_linux_mounts(mounts_text: str) -> list[tuple[str, str, str]]:
+    """Return list of (device, mount_point, fstype) for physical/network Linux mounts."""
+    results: list[tuple[str, str, str]] = []
+    seen_mounts: set[str] = set()
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        dev, raw_mount, fstype = parts[0], parts[1], parts[2]
+        mount_point = _decode_mount_escapes(raw_mount)
+        if mount_point in seen_mounts:
+            continue
+        if mount_point != "/" and fstype not in LINUX_DISK_FS_TYPES:
+            continue
+        if mount_point.startswith(("/snap/", "/sys", "/proc", "/dev", "/run")):
+            continue
+        seen_mounts.add(mount_point)
+        results.append((dev, mount_point, fstype))
+    return results
+
+
+def list_volumes(
+    run_system_checks: bool = True,
+    volumes_dir: str = "/Volumes",
+    is_darwin: Optional[bool] = None,
+) -> list[VolumeListing]:
+    darwin = sys.platform == "darwin" if is_darwin is None else is_darwin
+    listings: list[VolumeListing] = []
+    notes: list[str] = []
+
+    if darwin:
+        boot_name = "Macintosh HD"
+        external_entries: list[tuple[str, str]] = []
+        if os.path.isdir(volumes_dir):
+            entries: list[os.DirEntry[str]] = []
+            try:
+                with os.scandir(volumes_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name.lower())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_symlink() and os.path.realpath(entry.path) == "/":
+                        boot_name = entry.name
+                        continue
+                    if os.path.ismount(entry.path):
+                        external_entries.append((entry.name, entry.path))
+                except OSError:
+                    continue
+
+        boot_stat = "/System/Volumes/Data" if os.path.exists("/System/Volumes/Data") else "/"
+        targets: list[tuple[str, str, str, str]] = [
+            (boot_name, "/", boot_stat, "boot")
+        ]
+        for name, mpath in external_entries:
+            targets.append((name, mpath, mpath, "external"))
+
+        for name, mount_point, stat_path, kind in targets:
+            try:
+                total, used, free = _statvfs_metrics(stat_path)
+            except OSError:
+                continue
+            info = collect_diskutil_info(stat_path, notes) if run_system_checks else {}
+            fs_type = str(info.get("FilesystemType") or "unknown")
+            dev_node = str(info.get("DeviceNode") or "")
+            bus = str(info.get("BusProtocol") or info.get("Protocol") or "")
+            internal_val = info.get("Internal")
+            internal = bool(internal_val) if isinstance(internal_val, bool) else None
+            if info:
+                vol_name = str(info.get("VolumeName") or name)
+                if kind == "boot" and boot_name != "Macintosh HD":
+                    vol_name = boot_name
+                c_total = info.get("APFSContainerSize") or info.get("TotalSize")
+                c_free = (
+                    info.get("APFSContainerFree")
+                    if "APFSContainerFree" in info
+                    else info.get("FreeSpace")
+                )
+                if isinstance(c_total, int) and not isinstance(c_total, bool) and c_total > 0:
+                    total = c_total
+                if isinstance(c_free, int) and not isinstance(c_free, bool) and c_free >= 0:
+                    free = c_free
+                    used = max(0, total - free)
+                name = vol_name
+            used_pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+            listings.append(
+                {
+                    "name": name,
+                    "mount_point": mount_point,
+                    "stat_path": stat_path,
+                    "kind": kind,
+                    "filesystem": fs_type,
+                    "device": dev_node,
+                    "bus_protocol": bus,
+                    "internal": internal,
+                    "total_bytes": total,
+                    "total_human": format_bytes(total),
+                    "used_bytes": used,
+                    "used_human": format_bytes(used),
+                    "free_bytes": free,
+                    "free_human": format_bytes(free),
+                    "used_percent": used_pct,
+                }
+            )
+        return listings
+
+    # Linux / POSIX mount discovery
+    mounts_text = ""
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            mounts_text = fh.read()
+    except OSError:
+        mounts_text = "rootfs / unknown rw 0 0\n"
+
+    seen_dev_pairs: set[tuple[str, int]] = set()
+    parsed_mounts = parse_linux_mounts(mounts_text)
+    # Process "/" first so bind mounts of the root device are deduplicated after "/".
+    parsed_mounts.sort(key=lambda item: (0 if item[1] == "/" else 1, item[1]))
+    for dev, mount_point, fstype in parsed_mounts:
+        try:
+            st_mount = os.stat(mount_point)
+            total, used, free = _statvfs_metrics(mount_point)
+        except OSError:
+            continue
+        if total <= 0:
+            continue
+        dev_key = (dev, st_mount.st_dev)
+        if dev_key in seen_dev_pairs:
+            continue
+        seen_dev_pairs.add(dev_key)
+        kind = "boot" if mount_point == "/" else "external"
+        name = os.path.basename(mount_point) or "root"
+        used_pct = round((used / total) * 100.0, 1)
+        listings.append(
+            {
+                "name": name,
+                "mount_point": mount_point,
+                "stat_path": mount_point,
+                "kind": kind,
+                "filesystem": fstype,
+                "device": dev,
+                "bus_protocol": "",
+                "internal": True if kind == "boot" else None,
+                "total_bytes": total,
+                "total_human": format_bytes(total),
+                "used_bytes": used,
+                "used_human": format_bytes(used),
+                "free_bytes": free,
+                "free_human": format_bytes(free),
+                "used_percent": used_pct,
+            }
+        )
+    return listings
+
+
+def build_walk_boundaries(
+    scan_path: str,
+    kind: str,
+    is_darwin: bool,
+    root_dev: int,
+    data_dev: Optional[int],
+) -> tuple[set[int], set[str]]:
+    """Compute allowed st_dev IDs and excluded paths so APFS firmlinks work without external leaks."""
+    if kind == "boot":
+        if is_darwin:
+            allowed = {root_dev}
+            if data_dev is not None:
+                allowed.add(data_dev)
+            skip = {"/Volumes", "/System/Volumes", "/dev", "/net", "/home", "/.vol"}
+            return allowed, skip
+        return {root_dev}, {"/proc", "/sys", "/dev", "/run"}
+
+    skip_non_boot: set[str] = set()
+    if is_darwin and (scan_path == "/System" or is_within("/System/Volumes", scan_path)):
+        skip_non_boot.add("/System/Volumes")
+    return {root_dev}, skip_non_boot
+
+
+def resolve_target(
+    raw_target: Optional[str],
+    run_system_checks: bool = True,
+    volumes_dir: str = "/Volumes",
+    is_darwin: Optional[bool] = None,
+) -> TargetSpec:
+    darwin = sys.platform == "darwin" if is_darwin is None else is_darwin
+    raw_input = raw_target if raw_target is not None else "/"
+
+    resolved: Optional[str] = None
+    if raw_target is None:
+        resolved = "/"
+    else:
+        expanded = os.path.expanduser(raw_target)
+        if os.path.exists(expanded):
+            resolved = os.path.realpath(expanded)
+        else:
+            vol_candidate = os.path.join(volumes_dir, raw_target)
+            if os.path.exists(vol_candidate):
+                resolved = os.path.realpath(vol_candidate)
+            elif os.path.isdir(volumes_dir):
+                target_lower = raw_target.lower()
+                try:
+                    with os.scandir(volumes_dir) as it:
+                        for entry in it:
+                            if entry.name.lower() == target_lower:
+                                resolved = os.path.realpath(entry.path)
+                                break
+                except OSError:
+                    resolved = None
+
+    if resolved is None:
+        avail = list_volumes(
+            run_system_checks=run_system_checks,
+            volumes_dir=volumes_dir,
+            is_darwin=darwin,
+        )
+        target_lower = raw_input.lower()
+        for vol in avail:
+            if vol["name"].lower() == target_lower:
+                resolved = os.path.realpath(vol["mount_point"])
+                break
+        if resolved is None:
+            names = ", ".join(f"{v['name']} ({v['mount_point']})" for v in avail)
+            die(f"target not found: {raw_input!r}. Available volumes: {names or 'none'}")
+
+    if not os.path.isdir(resolved):
+        die(f"target is not a directory: {resolved}")
+
+    norm_vols = os.path.realpath(volumes_dir)
+    if resolved == "/":
+        kind = "boot"
+    elif os.path.ismount(resolved) or (
+        is_within(resolved, norm_vols)
+        and os.path.dirname(resolved) == norm_vols
+    ):
+        kind = "external"
+    else:
+        kind = "directory"
+
+    stat_path = (
+        "/System/Volumes/Data"
+        if (darwin and kind == "boot" and os.path.exists("/System/Volumes/Data"))
+        else resolved
+    )
+
+    try:
+        root_dev = os.stat(resolved).st_dev
+    except OSError as exc:
+        die(f"cannot stat target {resolved}: {exc}")
+
+    data_dev: Optional[int] = None
+    if darwin and kind == "boot" and os.path.exists("/System/Volumes/Data"):
+        try:
+            data_dev = os.stat("/System/Volumes/Data").st_dev
+        except OSError:
+            data_dev = None
+
+    allowed_devs, skip_paths = build_walk_boundaries(
+        resolved, kind, darwin, root_dev, data_dev
+    )
+
+    display_name = os.path.basename(resolved) or ("Macintosh HD" if darwin else "/")
+    if kind == "boot" and darwin:
+        display_name = "Macintosh HD"
+        if os.path.isdir(volumes_dir):
+            try:
+                with os.scandir(volumes_dir) as it:
+                    for entry in it:
+                        if entry.is_symlink() and os.path.realpath(entry.path) == "/":
+                            display_name = entry.name
+                            break
+            except OSError:
+                display_name = "Macintosh HD"
+
+    return TargetSpec(
+        raw_input=raw_input,
+        scan_path=resolved,
+        stat_path=stat_path,
+        kind=kind,
+        display_name=display_name,
+        allowed_devs=allowed_devs,
+        skip_paths=skip_paths,
+        is_darwin=darwin,
+        volumes_dir=norm_vols,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Known optimization target registry
+# ---------------------------------------------------------------------------
+
+
+def build_watched_specs(
+    target: TargetSpec, home_dir: Optional[str] = None
+) -> dict[str, WatchedSpec]:
+    """Build known cleanup/optimization targets scoped strictly inside target.scan_path."""
+    home = os.path.realpath(home_dir or os.path.expanduser("~"))
+    specs: list[WatchedSpec] = []
+
+    def add_spec(
+        rel_or_abs: str,
+        opt_id: str,
+        category: str,
+        title: str,
+        safety: str,
+        detail: str,
+        inspect_cmd: Optional[str] = None,
+        cleanup_cmd: Optional[str] = None,
+        parent: Optional[str] = None,
+        is_cache_or_trash: bool = False,
+        track_children: bool = False,
+        informational_only: bool = False,
+    ) -> None:
+        key = os.path.normpath(rel_or_abs)
+        if not is_within(key, target.scan_path):
+            return
+        parent_key = os.path.normpath(parent) if parent else None
+        specs.append(
+            WatchedSpec(
+                key=key,
+                opt_id=opt_id,
+                category=category,
+                title=title,
+                safety=safety,
+                detail=detail,
+                inspect_command=inspect_cmd,
+                cleanup_command=cleanup_cmd,
+                parent_key=parent_key,
+                is_cache_or_trash=is_cache_or_trash,
+                track_children=track_children,
+                informational_only=informational_only,
+            )
+        )
+
+    user_caches = os.path.join(home, "Library", "Caches")
+    dot_cache = os.path.join(home, ".cache")
+    app_support = os.path.join(home, "Library", "Application Support")
+    containers = os.path.join(home, "Library", "Containers")
+
+    # Trash
+    add_spec(
+        os.path.join(home, ".Trash"),
+        "user_trash",
+        "trash",
+        "User Trash (~/.Trash)",
+        "review",
+        "Deleted files still occupying disk space until Trash is emptied.",
+        inspect_cmd="ls -lh ~/.Trash",
+        cleanup_cmd="rm -rf ~/.Trash/*",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+
+    # Xcode & Simulators
+    add_spec(
+        os.path.join(home, "Library", "Developer", "Xcode", "DerivedData"),
+        "xcode_derived_data",
+        "developer_cache",
+        "Xcode DerivedData",
+        "safe",
+        "Intermediate build products and indexes; Xcode regenerates automatically.",
+        cleanup_cmd="rm -rf ~/Library/Developer/Xcode/DerivedData/*",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+    add_spec(
+        os.path.join(home, "Library", "Developer", "Xcode", "Archives"),
+        "xcode_archives",
+        "developer_data",
+        "Xcode App Archives",
+        "review",
+        "Archived app builds and dSYMs; keep only versions needed for symbolication.",
+        inspect_cmd="ls -lht ~/Library/Developer/Xcode/Archives",
+        track_children=True,
+    )
+    for platform_name in ("iOS", "watchOS", "tvOS"):
+        add_spec(
+            os.path.join(
+                home, "Library", "Developer", "Xcode", f"{platform_name} DeviceSupport"
+            ),
+            f"xcode_{platform_name.lower()}_device_support",
+            "developer_cache",
+            f"Xcode {platform_name} DeviceSupport",
+            "safe",
+            "Debug symbols cached per OS version; re-downloaded when a device connects.",
+            inspect_cmd=f"ls -lh ~/Library/Developer/Xcode/'{platform_name} DeviceSupport'",
+            is_cache_or_trash=True,
+        )
+    add_spec(
+        os.path.join(home, "Library", "Developer", "CoreSimulator", "Devices"),
+        "coresimulator_devices",
+        "developer_cache",
+        "CoreSimulator Devices",
+        "safe",
+        "iOS/watchOS simulator disk images; old runtimes and devices accumulate fast.",
+        inspect_cmd="xcrun simctl list devices",
+        cleanup_cmd="xcrun simctl delete unavailable",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, "Library", "Developer", "CoreSimulator", "Caches"),
+        "coresimulator_caches",
+        "developer_cache",
+        "CoreSimulator Caches",
+        "safe",
+        "Cached simulator dyld and runtime images.",
+        cleanup_cmd="rm -rf ~/Library/Developer/CoreSimulator/Caches/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        "/Library/Developer/CoreSimulator/Volumes",
+        "system_simulator_runtimes",
+        "developer_cache",
+        "System Simulator Runtimes",
+        "safe",
+        "Installed simulator runtime disk images; delete unused runtimes with simctl.",
+        inspect_cmd="xcrun simctl runtime list",
+        cleanup_cmd="xcrun simctl runtime delete all --notUsedSinceDays 90",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "com.apple.dt.Xcode"),
+        "xcode_user_cache",
+        "developer_cache",
+        "Xcode Download/IDE Cache",
+        "safe",
+        "Xcode IDE cache inside ~/Library/Caches.",
+        cleanup_cmd="rm -rf ~/Library/Caches/com.apple.dt.Xcode",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+
+    # Containers / VMs
+    add_spec(
+        os.path.join(containers, "com.docker.docker", "Data", "vms"),
+        "docker_vm_data",
+        "containers_vms",
+        "Docker Desktop VM Disk",
+        "review",
+        "Docker Desktop VM image (containers, images, volumes, build cache).",
+        inspect_cmd="docker system df -v",
+        cleanup_cmd="docker system prune --all --volumes && docker builder prune --all",
+        parent=containers,
+    )
+    add_spec(
+        os.path.join(home, ".orbstack"),
+        "orbstack_data",
+        "containers_vms",
+        "OrbStack Containers & VMs",
+        "review",
+        "OrbStack Linux machines, Docker images, and volumes.",
+        inspect_cmd="orb list && docker system df",
+        cleanup_cmd="docker system prune --all",
+    )
+    add_spec(
+        os.path.join(home, ".colima"),
+        "colima_data",
+        "containers_vms",
+        "Colima VM Images",
+        "review",
+        "Colima container runtime virtual machine disks.",
+        inspect_cmd="colima list",
+    )
+    add_spec(
+        os.path.join(home, ".lima"),
+        "lima_data",
+        "containers_vms",
+        "Lima Virtual Machines",
+        "review",
+        "Lima Linux VM disk images.",
+        inspect_cmd="limactl list",
+    )
+    add_spec(
+        os.path.join(home, ".local", "share", "containers"),
+        "podman_containers",
+        "containers_vms",
+        "Podman / Local Containers",
+        "review",
+        "Rootless container image and volume storage.",
+        cleanup_cmd="podman system prune --all",
+    )
+
+    # AI / LLM Models
+    add_spec(
+        os.path.join(home, ".ollama", "models"),
+        "ollama_models",
+        "ai_models",
+        "Ollama Local LLM Models",
+        "review",
+        "Downloaded LLM weights; remove unused models via ollama rm.",
+        inspect_cmd="ollama list",
+        cleanup_cmd="ollama rm <model>",
+    )
+    add_spec(
+        os.path.join(dot_cache, "huggingface"),
+        "huggingface_cache",
+        "ai_models",
+        "Hugging Face Model Cache",
+        "review",
+        "Cached model checkpoints and tokenizers; re-downloadable from Hub.",
+        inspect_cmd="du -sh ~/.cache/huggingface/hub/* 2>/dev/null",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+    add_spec(
+        os.path.join(home, ".lmstudio", "models"),
+        "lmstudio_models",
+        "ai_models",
+        "LM Studio Models",
+        "review",
+        "Downloaded GGUF/MLX local models.",
+        inspect_cmd="ls -lh ~/.lmstudio/models",
+        track_children=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "torch"),
+        "pytorch_cache",
+        "ai_models",
+        "PyTorch Hub Cache",
+        "safe",
+        "Downloaded pretrained PyTorch weights.",
+        cleanup_cmd="rm -rf ~/.cache/torch",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "whisper"),
+        "whisper_cache",
+        "ai_models",
+        "Whisper Model Cache",
+        "safe",
+        "Cached OpenAI Whisper model weights.",
+        cleanup_cmd="rm -rf ~/.cache/whisper",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+
+    # Homebrew & Package Managers
+    add_spec(
+        os.path.join(user_caches, "Homebrew"),
+        "homebrew_cache",
+        "package_cache",
+        "Homebrew Download Cache",
+        "safe",
+        "Cached bottles and source tarballs; Homebrew cleans safely.",
+        cleanup_cmd="brew cleanup --prune=all -s",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".npm"),
+        "npm_cache",
+        "package_cache",
+        "npm Cache (~/.npm)",
+        "safe",
+        "Cached npm tarballs and npx packages.",
+        cleanup_cmd="npm cache clean --force",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "Yarn"),
+        "yarn_library_cache",
+        "package_cache",
+        "Yarn Cache (Library/Caches)",
+        "safe",
+        "Cached Yarn packages.",
+        cleanup_cmd="yarn cache clean",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "yarn"),
+        "yarn_dot_cache",
+        "package_cache",
+        "Yarn Cache (~/.cache/yarn)",
+        "safe",
+        "Cached Yarn packages.",
+        cleanup_cmd="yarn cache clean",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    for idx, pnpm_path in enumerate(
+        (
+            os.path.join(home, "Library", "pnpm", "store"),
+            os.path.join(home, ".pnpm-store"),
+            os.path.join(home, ".local", "share", "pnpm", "store"),
+        )
+    ):
+        add_spec(
+            pnpm_path,
+            f"pnpm_store_{idx}",
+            "package_cache",
+            "pnpm Content-Addressable Store",
+            "safe",
+            "Shared pnpm package store; unreferenced packages can be pruned.",
+            cleanup_cmd="pnpm store prune",
+            is_cache_or_trash=True,
+        )
+    add_spec(
+        os.path.join(home, ".bun", "install", "cache"),
+        "bun_cache",
+        "package_cache",
+        "Bun Package Cache",
+        "safe",
+        "Cached Bun tarballs.",
+        cleanup_cmd="rm -rf ~/.bun/install/cache/*",
+        is_cache_or_trash=True,
+    )
+
+    # Python
+    add_spec(
+        os.path.join(user_caches, "pip"),
+        "pip_library_cache",
+        "package_cache",
+        "pip Wheel Cache (Library/Caches)",
+        "safe",
+        "Cached Python wheels and source distributions.",
+        cleanup_cmd="pip cache purge",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "pip"),
+        "pip_dot_cache",
+        "package_cache",
+        "pip Wheel Cache (~/.cache/pip)",
+        "safe",
+        "Cached Python wheels and source distributions.",
+        cleanup_cmd="pip cache purge",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "uv"),
+        "uv_library_cache",
+        "package_cache",
+        "uv Package Cache (Library/Caches)",
+        "safe",
+        "Cached Python packages and wheels managed by uv.",
+        cleanup_cmd="uv cache prune",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "uv"),
+        "uv_dot_cache",
+        "package_cache",
+        "uv Package Cache (~/.cache/uv)",
+        "safe",
+        "Cached Python packages and wheels managed by uv.",
+        cleanup_cmd="uv cache prune",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "pypoetry"),
+        "poetry_library_cache",
+        "package_cache",
+        "Poetry Cache (Library/Caches)",
+        "safe",
+        "Poetry package caches and artifacts.",
+        cleanup_cmd="poetry cache clear --all .",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "pypoetry"),
+        "poetry_dot_cache",
+        "package_cache",
+        "Poetry Cache (~/.cache/pypoetry)",
+        "safe",
+        "Poetry package caches and artifacts.",
+        cleanup_cmd="poetry cache clear --all .",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".conda", "pkgs"),
+        "conda_pkgs",
+        "package_cache",
+        "Conda Package Cache",
+        "safe",
+        "Extracted and tarball Conda packages.",
+        cleanup_cmd="conda clean --all",
+        is_cache_or_trash=True,
+    )
+
+    # Rust / Go / Java / Ruby / Misc
+    add_spec(
+        os.path.join(home, ".cargo", "registry", "cache"),
+        "cargo_registry_cache",
+        "package_cache",
+        "Cargo Registry Cache",
+        "safe",
+        "Downloaded Rust crate archives; re-downloaded on demand.",
+        cleanup_cmd="rm -rf ~/.cargo/registry/cache/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".cargo", "registry", "src"),
+        "cargo_registry_src",
+        "package_cache",
+        "Cargo Extracted Crate Sources",
+        "safe",
+        "Unpacked Rust crate source files.",
+        cleanup_cmd="rm -rf ~/.cargo/registry/src/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".cargo", "git"),
+        "cargo_git_cache",
+        "package_cache",
+        "Cargo Git Checkouts",
+        "safe",
+        "Cached git dependencies fetched by Cargo.",
+        cleanup_cmd="rm -rf ~/.cargo/git/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".rustup", "toolchains"),
+        "rustup_toolchains",
+        "developer_data",
+        "Rustup Toolchains",
+        "review",
+        "Installed Rust toolchains; remove old/unused versions with rustup.",
+        inspect_cmd="rustup toolchain list",
+        cleanup_cmd="rustup toolchain uninstall <toolchain>",
+        track_children=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "go-build"),
+        "go_build_library_cache",
+        "package_cache",
+        "Go Build Cache (Library/Caches)",
+        "safe",
+        "Compiled Go build cache.",
+        cleanup_cmd="go clean -cache",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "go-build"),
+        "go_build_dot_cache",
+        "package_cache",
+        "Go Build Cache (~/.cache/go-build)",
+        "safe",
+        "Compiled Go build cache.",
+        cleanup_cmd="go clean -cache",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, "go", "pkg", "mod"),
+        "go_mod_cache",
+        "package_cache",
+        "Go Module Cache",
+        "safe",
+        "Downloaded Go modules.",
+        cleanup_cmd="go clean -modcache",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".gradle", "caches"),
+        "gradle_cache",
+        "package_cache",
+        "Gradle Caches",
+        "safe",
+        "Cached Gradle dependencies and build outputs.",
+        cleanup_cmd="rm -rf ~/.gradle/caches/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".m2", "repository"),
+        "maven_repo",
+        "package_cache",
+        "Maven Local Repository",
+        "review",
+        "Cached Maven artifacts (~/.m2/repository).",
+        inspect_cmd="du -sh ~/.m2/repository/*",
+    )
+    add_spec(
+        os.path.join(user_caches, "CocoaPods"),
+        "cocoapods_cache",
+        "package_cache",
+        "CocoaPods Cache",
+        "safe",
+        "Cached iOS/macOS CocoaPods specs and pods.",
+        cleanup_cmd="pod cache clean --all",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".bundle", "cache"),
+        "bundler_cache",
+        "package_cache",
+        "Ruby Bundler Cache",
+        "safe",
+        "Cached Ruby gem files.",
+        cleanup_cmd="rm -rf ~/.bundle/cache/*",
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".rbenv", "versions"),
+        "rbenv_versions",
+        "developer_data",
+        "rbenv Ruby Versions",
+        "review",
+        "Installed Ruby interpreters; uninstall unused versions via rbenv.",
+        inspect_cmd="rbenv versions",
+        track_children=True,
+    )
+    add_spec(
+        os.path.join(user_caches, "ms-playwright"),
+        "playwright_library_cache",
+        "package_cache",
+        "Playwright Browsers (Library/Caches)",
+        "safe",
+        "Downloaded Chromium/Firefox/WebKit browser binaries.",
+        cleanup_cmd="rm -rf ~/Library/Caches/ms-playwright/*",
+        parent=user_caches,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(dot_cache, "ms-playwright"),
+        "playwright_dot_cache",
+        "package_cache",
+        "Playwright Browsers (~/.cache/ms-playwright)",
+        "safe",
+        "Downloaded Chromium/Firefox/WebKit browser binaries.",
+        cleanup_cmd="rm -rf ~/.cache/ms-playwright/*",
+        parent=dot_cache,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, ".vagrant.d", "boxes"),
+        "vagrant_boxes",
+        "containers_vms",
+        "Vagrant VM Boxes",
+        "review",
+        "Downloaded Vagrant base box images.",
+        inspect_cmd="vagrant box list",
+        cleanup_cmd="vagrant box prune",
+    )
+    add_spec(
+        "/nix/store",
+        "nix_store",
+        "package_cache",
+        "Nix Store (/nix/store)",
+        "review",
+        "Nix derivations and generations; prune unreferenced paths with nix-collect-garbage.",
+        cleanup_cmd="nix-collect-garbage -d",
+    )
+
+    # Umbrella Caches (reported net of separately-reported child caches)
+    add_spec(
+        user_caches,
+        "user_library_caches",
+        "caches",
+        "Other User App Caches (~/Library/Caches)",
+        "safe",
+        "Application and browser caches excluding already-listed dev/package caches.",
+        inspect_cmd="du -sh ~/Library/Caches/* 2>/dev/null | sort -hr | head -n 20",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+    add_spec(
+        dot_cache,
+        "user_dot_cache",
+        "caches",
+        "Other XDG Caches (~/.cache)",
+        "safe",
+        "CLI tool caches excluding already-listed ML/package caches.",
+        inspect_cmd="du -sh ~/.cache/* 2>/dev/null | sort -hr | head -n 20",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+    add_spec(
+        "/Library/Caches",
+        "system_library_caches",
+        "caches",
+        "System-Wide Caches (/Library/Caches)",
+        "review",
+        "System-level caches shared across users.",
+        inspect_cmd="du -sh /Library/Caches/* 2>/dev/null | sort -hr | head -n 20",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+
+    # iOS Backups & IPSWs
+    add_spec(
+        os.path.join(app_support, "MobileSync", "Backup"),
+        "ios_backups",
+        "backups",
+        "iOS Device Backups",
+        "review",
+        "Local iPhone/iPad backups; delete old device backups in Finder or System Settings.",
+        inspect_cmd="ls -lht ~/Library/Application\\ Support/MobileSync/Backup",
+        parent=app_support,
+        track_children=True,
+    )
+    for fw_name in ("iPhone", "iPad"):
+        add_spec(
+            os.path.join(home, "Library", "iTunes", f"{fw_name} Software Updates"),
+            f"ipsw_{fw_name.lower()}",
+            "installers",
+            f"{fw_name} IPSW Firmware Files",
+            "safe",
+            "Cached iOS/iPadOS restore images (.ipsw) no longer needed after update.",
+            inspect_cmd=f"ls -lh ~/Library/iTunes/'{fw_name} Software Updates'",
+        )
+
+    # Logs, Crash Reports & Cores
+    add_spec(
+        os.path.join(home, "Library", "Logs"),
+        "user_logs",
+        "logs",
+        "User Application Logs",
+        "safe",
+        "Log files and crash diagnostics in ~/Library/Logs.",
+        inspect_cmd="du -sh ~/Library/Logs/* 2>/dev/null | sort -hr | head -n 15",
+        cleanup_cmd="rm -rf ~/Library/Logs/*",
+        is_cache_or_trash=True,
+        track_children=True,
+    )
+    add_spec(
+        "/Library/Logs",
+        "system_logs",
+        "logs",
+        "System Logs (/Library/Logs)",
+        "review",
+        "System-wide service and crash logs.",
+        inspect_cmd="du -sh /Library/Logs/* 2>/dev/null | sort -hr | head -n 15",
+        track_children=True,
+    )
+    add_spec(
+        "/private/var/log",
+        "var_logs",
+        "logs",
+        "macOS System Logs (/private/var/log)",
+        "review",
+        "Daemon, ASL, and unified log archives.",
+        inspect_cmd="du -sh /private/var/log/* 2>/dev/null | sort -hr | head -n 15",
+        track_children=True,
+    )
+    add_spec(
+        "/cores",
+        "core_dumps",
+        "logs",
+        "Process Core Dumps (/cores)",
+        "safe",
+        "Crash core dumps; safe to delete unless debugging a crash.",
+        inspect_cmd="ls -lh /cores",
+        cleanup_cmd="sudo rm -f /cores/core.*",
+    )
+
+    # Mail, Messages, Downloads
+    add_spec(
+        os.path.join(
+            containers, "com.apple.mail", "Data", "Library", "Mail Downloads"
+        ),
+        "mail_downloads",
+        "attachments",
+        "Apple Mail Cached Attachments",
+        "safe",
+        "Locally cached copies of opened Mail attachments (originals stay on mail server).",
+        cleanup_cmd="rm -rf ~/Library/Containers/com.apple.mail/Data/Library/Mail\\ Downloads/*",
+        parent=containers,
+        is_cache_or_trash=True,
+    )
+    add_spec(
+        os.path.join(home, "Library", "Messages", "Attachments"),
+        "messages_attachments",
+        "attachments",
+        "Messages Attachments",
+        "review",
+        "Photos, videos, and files received in Messages.",
+        inspect_cmd="System Settings > General > Storage > Messages",
+    )
+    add_spec(
+        os.path.join(home, "Downloads"),
+        "downloads_dir",
+        "downloads",
+        "Downloads Folder (~/Downloads)",
+        "review",
+        "Downloaded installers, archives, and temporary files.",
+        inspect_cmd="ls -lhS ~/Downloads | head -n 25",
+        track_children=True,
+    )
+
+    # Application Support & Containers hotspots (net of separately-reported children)
+    add_spec(
+        app_support,
+        "app_support_hotspots",
+        "app_data",
+        "Application Support (~/Library/Application Support)",
+        "review",
+        "App data, Electron caches, and local databases (excluding MobileSync backups).",
+        inspect_cmd="du -sh ~/Library/Application\\ Support/* 2>/dev/null | sort -hr | head -n 20",
+        track_children=True,
+        informational_only=True,
+    )
+    add_spec(
+        containers,
+        "containers_hotspots",
+        "app_data",
+        "Sandboxed App Containers (~/Library/Containers)",
+        "review",
+        "Sandboxed macOS app storage (excluding Docker VM & Mail Downloads).",
+        inspect_cmd="du -sh ~/Library/Containers/* 2>/dev/null | sort -hr | head -n 20",
+        track_children=True,
+        informational_only=True,
+    )
+    add_spec(
+        os.path.join(home, "Library", "Group Containers"),
+        "group_containers_hotspots",
+        "app_data",
+        "Shared App Group Containers",
+        "review",
+        "Shared app suite data (e.g. Microsoft Office, Slack, Adobe, browsers).",
+        inspect_cmd="du -sh ~/Library/Group\\ Containers/* 2>/dev/null | sort -hr | head -n 20",
+        track_children=True,
+        informational_only=True,
+    )
+
+    # Cloud Storage local footprint
+    add_spec(
+        os.path.join(home, "Library", "CloudStorage"),
+        "cloud_storage_local",
+        "cloud_storage",
+        "Cloud Drive Local Cache (CloudStorage)",
+        "review",
+        "Locally pinned files from Google Drive, Dropbox, OneDrive, or Box.",
+        inspect_cmd="ls -lh ~/Library/CloudStorage",
+        track_children=True,
+        informational_only=True,
+    )
+    add_spec(
+        os.path.join(home, "Library", "Mobile Documents"),
+        "icloud_drive_local",
+        "cloud_storage",
+        "iCloud Drive Local Footprint",
+        "review",
+        "Locally downloaded iCloud Drive files; right-click > Remove Download to evict.",
+        inspect_cmd="ls -lh ~/Library/Mobile\\ Documents",
+        track_children=True,
+        informational_only=True,
+    )
+
+    # External volume targets (also registered whenever present at scan_path)
+    if target.kind == "external" or target.scan_path != "/":
+        add_spec(
+            os.path.join(target.scan_path, ".Trashes"),
+            "volume_trashes",
+            "trash",
+            "Volume Trash (.Trashes)",
+            "review",
+            "Deleted items residing in this volume's .Trashes directory.",
+            inspect_cmd=f"ls -la '{target.scan_path}/.Trashes'",
+            cleanup_cmd=f"rm -rf '{target.scan_path}/.Trashes/'*",
+            is_cache_or_trash=True,
+        )
+        add_spec(
+            os.path.join(target.scan_path, ".Spotlight-V100"),
+            "volume_spotlight",
+            "system_index",
+            "Volume Spotlight Index (.Spotlight-V100)",
+            "caution",
+            "Spotlight search index on this volume; disable indexing if unwanted.",
+            cleanup_cmd=f"sudo mdutil -i off '{target.scan_path}' && sudo mdutil -E '{target.scan_path}'",
+            is_cache_or_trash=True,
+        )
+        add_spec(
+            os.path.join(target.scan_path, ".fseventsd"),
+            "volume_fseventsd",
+            "system_index",
+            "Volume FSEvents Log (.fseventsd)",
+            "caution",
+            "macOS filesystem event journal stored on this volume.",
+            is_cache_or_trash=True,
+        )
+        add_spec(
+            os.path.join(target.scan_path, ".TemporaryItems"),
+            "volume_temp_items",
+            "caches",
+            "Volume Temporary Items (.TemporaryItems)",
+            "safe",
+            "Incomplete file copy or app temporary staging files.",
+            cleanup_cmd=f"rm -rf '{target.scan_path}/.TemporaryItems/'*",
+            is_cache_or_trash=True,
+        )
+        add_spec(
+            os.path.join(target.scan_path, "Backups.backupdb"),
+            "timemachine_backupdb",
+            "backups",
+            "Time Machine Backups (Backups.backupdb)",
+            "review",
+            "Legacy HFS+ Time Machine backup tree; prune old snapshots via tmutil.",
+            inspect_cmd=f"tmutil listbackups -d '{target.scan_path}'",
+        )
+
+    return {s.key: s for s in specs}
+
+
+# ---------------------------------------------------------------------------
+# Project build artifact detection
+# ---------------------------------------------------------------------------
+
+
+def detect_artifact_kind(
+    name: str,
+    full_path: str,
+    sibling_names: frozenset[str],
+    watched_keys: frozenset[str],
+) -> Optional[str]:
+    """Identify regenerable project build/dependency directories safely."""
+    if os.path.normpath(full_path) in watched_keys:
+        return None
+    if name == "node_modules":
+        return "node_modules"
+    if name == "target":
+        if "Cargo.toml" in sibling_names:
+            return "rust-target"
+        if "pom.xml" in sibling_names:
+            return "maven-target"
+        return None
+    if name in (".venv", "venv"):
+        if os.path.isfile(os.path.join(full_path, "pyvenv.cfg")):
+            return "python-venv"
+        return None
+    if name == ".build":
+        if "Package.swift" in sibling_names:
+            return "swift-build"
+        return None
+    if name == "Pods":
+        if "Podfile" in sibling_names:
+            return "cocoapods"
+        return None
+    if name == "build":
+        if (
+            "build.gradle" in sibling_names
+            or "build.gradle.kts" in sibling_names
+            or "CMakeLists.txt" in sibling_names
+        ):
+            return "gradle-cmake-build"
+        return None
+    if name == "DerivedData":
+        return "xcode-derived-data"
+    if name in (".next", ".nuxt", ".turbo", ".parcel-cache"):
+        return "js-build-cache"
+    if name == ".terraform":
+        return "terraform-providers"
+    if name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"):
+        return "python-cache"
+    return None
+
+
+ARTIFACT_METADATA: dict[str, tuple[str, str, str]] = {
+    "node_modules": (
+        "Node.js Dependencies (node_modules)",
+        "safe",
+        "Reinstall anytime with npm/yarn/pnpm install.",
+    ),
+    "rust-target": (
+        "Rust Build Artifacts (target/)",
+        "safe",
+        "Recompile anytime with cargo build (or clean with cargo clean).",
+    ),
+    "maven-target": (
+        "Maven Build Artifacts (target/)",
+        "safe",
+        "Regenerable via mvn package.",
+    ),
+    "python-venv": (
+        "Python Virtual Environments (.venv / venv)",
+        "review",
+        "Recreate from requirements.txt or pyproject.toml.",
+    ),
+    "swift-build": (
+        "SwiftPM Build Artifacts (.build/)",
+        "safe",
+        "Regenerate with swift build.",
+    ),
+    "cocoapods": (
+        "CocoaPods Project Directories (Pods/)",
+        "safe",
+        "Regenerate with pod install.",
+    ),
+    "gradle-cmake-build": (
+        "Gradle / CMake Build Directories (build/)",
+        "safe",
+        "Regenerable build output directory.",
+    ),
+    "xcode-derived-data": (
+        "Project DerivedData Directories",
+        "safe",
+        "Intermediate Xcode build products.",
+    ),
+    "js-build-cache": (
+        "Frontend Framework Caches (.next/.nuxt/.turbo/.parcel-cache)",
+        "safe",
+        "Regenerable framework build caches.",
+    ),
+    "terraform-providers": (
+        "Terraform Provider Caches (.terraform/)",
+        "safe",
+        "Re-download providers anytime with terraform init.",
+    ),
+    "python-cache": (
+        "Python Bytecode & Tool Caches (__pycache__/pytest/mypy/ruff)",
+        "safe",
+        "Regenerable Python bytecode and linter/test caches.",
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Single-pass iterative filesystem scanner
+# ---------------------------------------------------------------------------
+
+
+def _push_heap(
+    heap: list[tuple[int, str, FileEntryDict]],
+    max_items: int,
+    item: FileEntryDict,
+) -> None:
+    if max_items <= 0:
+        return
+    key = (item["allocated_bytes"], item["path"], item)
+    if len(heap) < max_items:
+        heapq.heappush(heap, key)
+    elif item["allocated_bytes"] > heap[0][0]:
+        heapq.heapreplace(heap, key)
+
+
+def _record_error(
+    sample_paths: list[str], path: str, is_perm: bool, counts: list[int]
+) -> None:
+    if is_perm:
+        counts[0] += 1
+    else:
+        counts[1] += 1
+    if len(sample_paths) < 50:
+        sample_paths.append(path)
+
+
+def scan_filesystem(
+    target: TargetSpec,
+    config: ScanConfig,
+    watched_specs: dict[str, WatchedSpec],
+    now: Optional[float] = None,
+) -> ScanResult:
+    """Single-pass iterative walk using os.scandir without following symlinks."""
+    scan_now = time.time() if now is None else now
+    root_name = target.display_name if target.kind in ("boot", "external") else (
+        os.path.basename(target.scan_path) or target.scan_path
+    )
+    root_node = DirNode(name=root_name, path=target.scan_path, depth=0)
+
+    seen_inodes: set[tuple[int, int]] = set()
+    category_stats: dict[str, list[int]] = {
+        cat: [0, 0, 0] for cat in CATEGORY_ORDER
+    }
+    age_stats: dict[str, list[int]] = {
+        key: [0, 0] for key, _, _ in AGE_BUCKETS
+    }
+
+    largest_heap: list[tuple[int, str, FileEntryDict]] = []
+    installer_heap: list[tuple[int, str, FileEntryDict]] = []
+    stale_heap: list[tuple[int, str, FileEntryDict]] = []
+    max_tracked_files = max(config.top_n, 30)
+    stale_file_min_days = (
+        config.stale_days if config.stale_days_explicit else max(config.stale_days, 180)
+    )
+
+    watched_accs: dict[str, WatchedAcc] = {
+        key: WatchedAcc(spec=spec) for key, spec in watched_specs.items()
+    }
+    watched_keys = frozenset(watched_specs.keys())
+    artifact_accs: list[ArtifactAcc] = []
+    dupe_candidates: dict[int, list[tuple[str, int, float]]] = {}
+
+    scanned_allocated = 0
+    scanned_logical = 0
+    files_scanned = 0
+    dirs_scanned = 0
+    symlinks_skipped = 0
+    hardlinks_deduped = 0
+    hardlink_saved_bytes = 0
+    dataless_files_count = 0
+    dataless_logical_bytes = 0
+    error_counts = [0, 0]  # [permission_denied, other_error]
+    sample_error_paths: list[str] = []
+
+    tree_max_depth = config.max_depth + 1
+    show_progress = (not config.quiet) and sys.stderr.isatty()
+    progress_written = False
+    last_progress = 0.0
+
+    # Initialize active watches if scan_path itself is inside or matches a watched spec.
+    initial_watches: list[tuple[WatchedAcc, Optional[str]]] = []
+    norm_scan = os.path.normpath(target.scan_path)
+    for key, acc in watched_accs.items():
+        if is_within(norm_scan, key):
+            bucket: Optional[str] = None
+            if acc.spec.track_children and norm_scan != key:
+                rel = os.path.relpath(norm_scan, key)
+                bucket = rel.split(os.sep, 1)[0]
+            initial_watches.append((acc, bucket))
+
+    initial_cache = any(
+        acc.spec.is_cache_or_trash for acc, _ in initial_watches
+    )
+    initial_cloud = is_cloud_root_dir(norm_scan)
+    initial_sys = norm_scan in ("/System", "/usr") or is_within(norm_scan, "/System") or is_within(norm_scan, "/usr")
+
+    # Stack entry:
+    # (dir_path, depth, nearest_node, watches, inside_cache, inside_artifact, in_cloud, is_sys_os)
+    stack: list[
+        tuple[
+            str,
+            int,
+            DirNode,
+            tuple[tuple[WatchedAcc, Optional[str]], ...],
+            bool,
+            Optional[ArtifactAcc],
+            bool,
+            bool,
+        ]
+    ] = [
+        (
+            target.scan_path,
+            0,
+            root_node,
+            tuple(initial_watches),
+            initial_cache,
+            None,
+            initial_cloud,
+            initial_sys,
+        )
+    ]
+
+    all_nodes: list[DirNode] = [root_node]
+
+    while stack:
+        (
+            dir_path,
+            depth,
+            node,
+            watches,
+            inside_cache,
+            inside_artifact,
+            in_cloud,
+            is_sys_os,
+        ) = stack.pop()
+
+        dirs_scanned += 1
+        if show_progress and (dirs_scanned & 255) == 0:
+            now_mono = time.monotonic()
+            if now_mono - last_progress >= 0.25:
+                last_progress = now_mono
+                progress_written = True
+                short_dir = dir_path if len(dir_path) <= 45 else "..." + dir_path[-42:]
+                sys.stderr.write(
+                    f"\rScanning: {files_scanned:,} files, "
+                    f"{format_bytes(scanned_allocated)} | {short_dir:<45}"
+                )
+                sys.stderr.flush()
+
+        try:
+            with os.scandir(dir_path) as it:
+                entries = list(it)
+        except PermissionError:
+            _record_error(sample_error_paths, dir_path, True, error_counts)
+            continue
+        except OSError:
+            _record_error(sample_error_paths, dir_path, False, error_counts)
+            continue
+
+        entry_names = frozenset(e.name for e in entries)
+
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    symlinks_skipped += 1
+                    continue
+
+                is_dir = entry.is_dir(follow_symlinks=False)
+                st = entry.stat(follow_symlinks=False)
+            except PermissionError:
+                _record_error(sample_error_paths, entry.path, True, error_counts)
+                continue
+            except OSError:
+                _record_error(sample_error_paths, entry.path, False, error_counts)
+                continue
+
+            if is_dir:
+                if entry.path in target.skip_paths:
+                    continue
+                if st.st_dev not in target.allowed_devs:
+                    continue
+
+                child_depth = depth + 1
+                child_watches_list: list[tuple[WatchedAcc, Optional[str]]] = []
+                for w_acc, bucket in watches:
+                    if bucket is None and w_acc.spec.track_children:
+                        child_watches_list.append((w_acc, entry.name))
+                    else:
+                        child_watches_list.append((w_acc, bucket))
+
+                norm_epath = os.path.normpath(entry.path)
+                matched_acc = watched_accs.get(norm_epath)
+                if matched_acc is None:
+                    # Dynamic macOS installer apps in /Applications or backup bundles on external drives
+                    if (
+                        dir_path == "/Applications"
+                        and entry.name.startswith("Install macOS")
+                        and entry.name.endswith(".app")
+                    ):
+                        dyn_spec = WatchedSpec(
+                            key=norm_epath,
+                            opt_id=f"macos_installer_{entry.name}",
+                            category="installers",
+                            title=f"macOS Installer ({entry.name})",
+                            safety="safe",
+                            detail="Leftover macOS installer app; delete after upgrading macOS.",
+                            cleanup_command=f"rm -rf '{norm_epath}'",
+                            inspect_command=f"ls -ld '{norm_epath}'",
+                        )
+                        matched_acc = WatchedAcc(spec=dyn_spec)
+                        watched_accs[norm_epath] = matched_acc
+                    elif (
+                        target.kind == "external"
+                        and depth == 0
+                        and entry.name.endswith((".backupbundle", ".sparsebundle"))
+                    ):
+                        dyn_spec = WatchedSpec(
+                            key=norm_epath,
+                            opt_id=f"bundle_{entry.name}",
+                            category="backups",
+                            title=f"Backup / Disk Bundle ({entry.name})",
+                            safety="review",
+                            detail="Sparsebundle or Time Machine backup bundle on external volume.",
+                            inspect_command=f"ls -lh '{norm_epath}'",
+                        )
+                        matched_acc = WatchedAcc(spec=dyn_spec)
+                        watched_accs[norm_epath] = matched_acc
+
+                if matched_acc is not None:
+                    child_watches_list.append((matched_acc, None))
+
+                child_inside_cache = inside_cache or (
+                    matched_acc is not None and matched_acc.spec.is_cache_or_trash
+                )
+                child_in_cloud = in_cloud or is_cloud_root_dir(norm_epath)
+                child_is_sys = is_sys_os or (norm_epath in ("/System", "/usr"))
+
+                child_artifact = inside_artifact
+                if (
+                    child_artifact is None
+                    and not child_inside_cache
+                    and not child_in_cloud
+                    and not child_is_sys
+                ):
+                    art_kind = detect_artifact_kind(
+                        entry.name, norm_epath, entry_names, watched_keys
+                    )
+                    if art_kind is not None:
+                        child_artifact = ArtifactAcc(
+                            path=norm_epath,
+                            kind=art_kind,
+                            newest_mtime=st.st_mtime,
+                        )
+                        artifact_accs.append(child_artifact)
+
+                if child_depth <= tree_max_depth and not node.is_package:
+                    is_pkg = entry.name.endswith(PACKAGE_SUFFIXES)
+                    child_node = DirNode(
+                        name=entry.name,
+                        path=entry.path,
+                        depth=child_depth,
+                        is_package=is_pkg,
+                    )
+                    node.children[entry.name] = child_node
+                    all_nodes.append(child_node)
+                    next_node = child_node
+                else:
+                    next_node = node
+
+                stack.append(
+                    (
+                        entry.path,
+                        child_depth,
+                        next_node,
+                        tuple(child_watches_list),
+                        child_inside_cache,
+                        child_artifact,
+                        child_in_cloud,
+                        child_is_sys,
+                    )
+                )
+                continue
+
+            # Regular file (skip special devices/FIFOs/sockets)
+            if not entry.is_file(follow_symlinks=False):
+                continue
+
+            if st.st_nlink > 1:
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in seen_inodes:
+                    hardlinks_deduped += 1
+                    hl_blocks: Optional[int] = getattr(st, "st_blocks", None)
+                    saved = hl_blocks * 512 if hl_blocks is not None else st.st_size
+                    hardlink_saved_bytes += saved
+                    continue
+                seen_inodes.add(inode_key)
+
+            logical = st.st_size
+            blocks: Optional[int] = getattr(st, "st_blocks", None)
+            allocated = blocks * 512 if blocks is not None else logical
+            st_flags: int = int(getattr(st, "st_flags", 0))
+
+            is_dataless = bool(st_flags & SF_DATALESS) or (
+                allocated == 0 and logical >= 4096 and in_cloud
+            )
+            if is_dataless:
+                dataless_files_count += 1
+                dataless_logical_bytes += logical
+                continue
+
+            is_sparse = logical > 0 and allocated < int(logical * 0.85)
+            files_scanned += 1
+            scanned_allocated += allocated
+            scanned_logical += logical
+
+            node.direct_allocated += allocated
+            node.direct_logical += logical
+            node.direct_files += 1
+
+            cat = classify_extension(entry.name)
+            cat_bucket = category_stats[cat]
+            cat_bucket[0] += allocated
+            cat_bucket[1] += logical
+            cat_bucket[2] += 1
+
+            mtime = st.st_mtime
+            mtime_iso, age_days = format_age(mtime, scan_now)
+            age_key = age_bucket_for_days(age_days)
+            age_bucket = age_stats[age_key]
+            age_bucket[0] += allocated
+            age_bucket[1] += 1
+
+            for w_acc, bucket in watches:
+                w_acc.allocated_bytes += allocated
+                w_acc.logical_bytes += logical
+                w_acc.file_count += 1
+                if mtime > w_acc.newest_mtime:
+                    w_acc.newest_mtime = mtime
+                if bucket is not None:
+                    w_acc.children[bucket] = w_acc.children.get(bucket, 0) + allocated
+
+            if inside_artifact is not None:
+                inside_artifact.allocated_bytes += allocated
+                inside_artifact.logical_bytes += logical
+                inside_artifact.file_count += 1
+                if mtime > inside_artifact.newest_mtime:
+                    inside_artifact.newest_mtime = mtime
+
+            if allocated >= config.min_file_bytes or len(largest_heap) < max_tracked_files:
+                file_entry: FileEntryDict = {
+                    "path": entry.path,
+                    "allocated_bytes": allocated,
+                    "allocated_human": format_bytes(allocated),
+                    "logical_bytes": logical,
+                    "logical_human": format_bytes(logical),
+                    "mtime_iso": mtime_iso,
+                    "age_days": age_days,
+                    "category": cat,
+                    "is_sparse": is_sparse,
+                }
+                _push_heap(largest_heap, max_tracked_files, file_entry)
+
+                lower_name = entry.name.lower()
+                if (
+                    allocated >= config.min_file_bytes
+                    and lower_name.endswith(INSTALLER_EXTENSIONS)
+                    and not inside_cache
+                    and not is_sys_os
+                ):
+                    _push_heap(installer_heap, 25, file_entry)
+
+                if (
+                    allocated >= config.min_file_bytes
+                    and age_days >= stale_file_min_days
+                    and not is_sys_os
+                    and not inside_cache
+                    and not is_within(entry.path, "/Applications")
+                ):
+                    _push_heap(stale_heap, 25, file_entry)
+
+            if (
+                not config.no_dupes
+                and not inside_cache
+                and not in_cloud
+                and not is_sys_os
+                and allocated >= config.dupe_min_bytes
+                and logical >= config.dupe_min_bytes
+            ):
+                dupe_candidates.setdefault(logical, []).append(
+                    (entry.path, allocated, mtime)
+                )
+
+    if progress_written:
+        sys.stderr.write("\r" + " " * 90 + "\r")
+        sys.stderr.flush()
+
+    # Post-order bottom-up rollup so every DirNode holds exact cumulative totals.
+    for dnode in reversed(all_nodes):
+        tot_alloc = dnode.direct_allocated
+        tot_logic = dnode.direct_logical
+        tot_files = dnode.direct_files
+        for child in dnode.children.values():
+            tot_alloc += child.total_allocated
+            tot_logic += child.total_logical
+            tot_files += child.total_files
+        dnode.total_allocated = tot_alloc
+        dnode.total_logical = tot_logic
+        dnode.total_files = tot_files
+
+    largest_files = sorted(
+        (item[2] for item in largest_heap),
+        key=lambda x: (-x["allocated_bytes"], x["path"]),
+    )[: config.top_n]
+    installers = sorted(
+        (item[2] for item in installer_heap),
+        key=lambda x: (-x["allocated_bytes"], x["path"]),
+    )
+    stale_large_files = sorted(
+        (item[2] for item in stale_heap),
+        key=lambda x: (-x["allocated_bytes"], x["path"]),
+    )
+
+    return ScanResult(
+        root_node=root_node,
+        scanned_allocated_bytes=scanned_allocated,
+        scanned_logical_bytes=scanned_logical,
+        files_scanned=files_scanned,
+        dirs_scanned=dirs_scanned,
+        symlinks_skipped=symlinks_skipped,
+        hardlinks_deduped=hardlinks_deduped,
+        hardlink_saved_bytes=hardlink_saved_bytes,
+        dataless_files_count=dataless_files_count,
+        dataless_logical_bytes=dataless_logical_bytes,
+        category_stats=category_stats,
+        age_stats=age_stats,
+        largest_files=largest_files,
+        installers=installers,
+        stale_large_files=stale_large_files,
+        watched_accs=watched_accs,
+        artifact_accs=artifact_accs,
+        dupe_candidates=dupe_candidates,
+        permission_denied_count=error_counts[0],
+        other_error_count=error_counts[1],
+        sample_error_paths=sample_error_paths,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Duplicate verification (two-stage SHA-256)
+# ---------------------------------------------------------------------------
+
+
+def _partial_sha256(path: str, file_size: int) -> Optional[str]:
+    """Hash first 64 KB + last 64 KB + exact size to prune non-matching candidates fast."""
+    chunk = 65536
+    hasher = hashlib.sha256()
+    hasher.update(str(file_size).encode("ascii"))
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(chunk)
+            hasher.update(head)
+            if file_size > chunk:
+                tail_offset = max(chunk, file_size - chunk)
+                fh.seek(tail_offset)
+                hasher.update(fh.read(chunk))
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
+def _full_sha256(path: str) -> Optional[str]:
+    hasher = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                buf = fh.read(1048576)
+                if not buf:
+                    break
+                hasher.update(buf)
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
+def find_duplicate_groups(
+    candidates: dict[int, list[tuple[str, int, float]]],
+    max_groups: int = 20,
+) -> list[DuplicateGroupDict]:
+    """Verify candidate duplicate files with partial then full streaming SHA-256."""
+    groups: list[DuplicateGroupDict] = []
+
+    for logical_size, items in sorted(candidates.items(), key=lambda kv: -kv[0]):
+        if len(items) < 2:
+            continue
+
+        by_partial: dict[str, list[tuple[str, int]]] = {}
+        for path, alloc_bytes, _ in items:
+            p_hash = _partial_sha256(path, logical_size)
+            if p_hash is not None:
+                by_partial.setdefault(p_hash, []).append((path, alloc_bytes))
+
+        for partial_group in by_partial.values():
+            if len(partial_group) < 2:
+                continue
+            by_full: dict[str, list[tuple[str, int]]] = {}
+            for path, alloc_bytes in partial_group:
+                f_hash = _full_sha256(path)
+                if f_hash is not None:
+                    by_full.setdefault(f_hash, []).append((path, alloc_bytes))
+
+            for digest, dupes in by_full.items():
+                if len(dupes) < 2:
+                    continue
+                dupes_sorted = sorted(dupes, key=lambda x: x[0])
+                total_alloc = sum(d[1] for d in dupes_sorted)
+                max_single = max(d[1] for d in dupes_sorted)
+                reclaimable = max(0, total_alloc - max_single)
+                if reclaimable <= 0:
+                    continue
+                groups.append(
+                    {
+                        "sha256": digest,
+                        "file_size_bytes": logical_size,
+                        "file_size_human": format_bytes(logical_size),
+                        "reclaimable_bytes": reclaimable,
+                        "reclaimable_human": format_bytes(reclaimable),
+                        "count": len(dupes_sorted),
+                        "paths": [d[0] for d in dupes_sorted],
+                    }
+                )
+
+    groups.sort(key=lambda g: (-g["reclaimable_bytes"], g["paths"][0]))
+    return groups[:max_groups]
+
+
+# ---------------------------------------------------------------------------
+# Report assembly, deduplication & AI hints
+# ---------------------------------------------------------------------------
+
+
+def _child_bucket_for_path(parent_key: str, child_key: str) -> Optional[str]:
+    if not is_within(child_key, parent_key) or child_key == parent_key:
+        return None
+    rel = os.path.relpath(child_key, parent_key)
+    return rel.split(os.sep, 1)[0]
+
+
+def _build_optimizations(
+    config: ScanConfig,
+    scan: ScanResult,
+    apfs_info: Optional[ApfsInfo],
+    docker_rows: list[DockerRow],
+    dupe_groups: list[DuplicateGroupDict],
+    now: float,
+) -> tuple[list[OptimizationDict], set[str], list[tuple[str, int]], set[str]]:
+    """Assemble deduplicated optimization items plus covered path index."""
+    min_opt_bytes = config.min_file_bytes
+
+    optimizations: list[OptimizationDict] = []
+    covered_paths: set[str] = set()
+    explained_items: list[tuple[str, int]] = []
+    informational_ids: set[str] = set()
+    deducted_by_parent: dict[str, int] = {}
+    deducted_files_by_parent: dict[str, int] = {}
+    deducted_child_buckets: dict[str, dict[str, int]] = {}
+
+    # 1. Specific watched targets (children / standalone)
+    specific_accs = [
+        acc
+        for acc in scan.watched_accs.values()
+        if not acc.spec.track_children or acc.spec.parent_key is not None
+    ]
+    parent_keys = {
+        acc.spec.parent_key
+        for acc in scan.watched_accs.values()
+        if acc.spec.parent_key is not None
+    }
+    umbrella_keys = parent_keys | {
+        acc.spec.key
+        for acc in scan.watched_accs.values()
+        if acc.spec.track_children and acc.spec.informational_only
+    }
+    seen_ids: set[str] = set()
+
+    for acc in specific_accs:
+        if acc.spec.key in umbrella_keys:
+            continue
+        seen_ids.add(acc.spec.key)
+        if acc.allocated_bytes < min_opt_bytes:
+            continue
+
+        reclaim = acc.allocated_bytes
+        detail = acc.spec.detail
+        cleanup_cmd = acc.spec.cleanup_command
+        inspect_cmd = acc.spec.inspect_command
+
+        # Enrich Docker VM item with live docker df breakdown if available.
+        if acc.spec.opt_id == "docker_vm_data" and docker_rows:
+            total_docker_reclaim = sum(r["reclaimable_bytes"] for r in docker_rows)
+            summary_bits = [
+                f"{r['type']}: {r['size_str']} ({r['reclaimable_str']} reclaimable)"
+                for r in docker_rows
+                if r["size_bytes"] > 0
+            ]
+            if summary_bits:
+                detail = f"{detail} Live docker df: {'; '.join(summary_bits)}."
+            if total_docker_reclaim > 0:
+                reclaim = min(acc.allocated_bytes, total_docker_reclaim) or acc.allocated_bytes
+
+        _, age_days = format_age(acc.newest_mtime, now)
+        paths_list: list[OptimizationPathDict] = []
+        if acc.children:
+            for sub_name, sub_bytes in sorted(
+                acc.children.items(), key=lambda kv: -kv[1]
+            )[:10]:
+                if sub_bytes <= 0:
+                    continue
+                paths_list.append(
+                    {
+                        "path": os.path.join(acc.spec.key, sub_name),
+                        "size_bytes": sub_bytes,
+                        "size_human": format_bytes(sub_bytes),
+                        "age_days": None,
+                        "stale": False,
+                    }
+                )
+            direct_rem = max(0, acc.allocated_bytes - sum(acc.children.values()))
+            if direct_rem >= min_opt_bytes or not paths_list:
+                paths_list.append(
+                    {
+                        "path": f"{acc.spec.key} (direct files)",
+                        "size_bytes": direct_rem or acc.allocated_bytes,
+                        "size_human": format_bytes(direct_rem or acc.allocated_bytes),
+                        "age_days": age_days if acc.newest_mtime > 0 else None,
+                        "stale": acc.newest_mtime > 0 and age_days >= config.stale_days,
+                    }
+                )
+        else:
+            paths_list.append(
+                {
+                    "path": acc.spec.key,
+                    "size_bytes": acc.allocated_bytes,
+                    "size_human": format_bytes(acc.allocated_bytes),
+                    "age_days": age_days if acc.newest_mtime > 0 else None,
+                    "stale": acc.newest_mtime > 0 and age_days >= config.stale_days,
+                }
+            )
+
+        if acc.spec.informational_only:
+            informational_ids.add(acc.spec.opt_id)
+
+        optimizations.append(
+            {
+                "id": acc.spec.opt_id,
+                "category": acc.spec.category,
+                "title": acc.spec.title,
+                "safety": acc.spec.safety,
+                "reclaimable_bytes": reclaim,
+                "reclaimable_human": format_bytes(reclaim),
+                "exact_size_known": True,
+                "item_count": acc.file_count,
+                "detail": detail,
+                "inspect_command": inspect_cmd,
+                "cleanup_command": cleanup_cmd,
+                "paths": paths_list,
+            }
+        )
+        covered_paths.add(acc.spec.key)
+        explained_items.append((acc.spec.key, acc.allocated_bytes))
+
+        if acc.spec.parent_key:
+            p_key = acc.spec.parent_key
+            deducted_by_parent[p_key] = (
+                deducted_by_parent.get(p_key, 0) + acc.allocated_bytes
+            )
+            deducted_files_by_parent[p_key] = (
+                deducted_files_by_parent.get(p_key, 0) + acc.file_count
+            )
+            bucket_name = _child_bucket_for_path(p_key, acc.spec.key)
+            if bucket_name:
+                b_map = deducted_child_buckets.setdefault(p_key, {})
+                b_map[bucket_name] = b_map.get(bucket_name, 0) + acc.allocated_bytes
+
+    # 2. Umbrella / parent watched targets (net of already-reported children)
+    for key, acc in scan.watched_accs.items():
+        if key in seen_ids:
+            continue
+        deducted = deducted_by_parent.get(key, 0)
+        net_bytes = max(0, acc.allocated_bytes - deducted)
+        if net_bytes < min_opt_bytes:
+            continue
+
+        net_files = max(0, acc.file_count - deducted_files_by_parent.get(key, 0))
+        b_deducts = deducted_child_buckets.get(key, {})
+        top_children: list[OptimizationPathDict] = []
+        raw_children_sum = 0
+        for sub_name, sub_bytes in sorted(
+            acc.children.items(), key=lambda kv: -kv[1]
+        ):
+            raw_children_sum += sub_bytes
+            net_sub = max(0, sub_bytes - b_deducts.get(sub_name, 0))
+            if net_sub <= 0:
+                continue
+            if len(top_children) < 12:
+                top_children.append(
+                    {
+                        "path": os.path.join(key, sub_name),
+                        "size_bytes": net_sub,
+                        "size_human": format_bytes(net_sub),
+                        "age_days": None,
+                        "stale": False,
+                    }
+                )
+
+        direct_net = max(0, acc.allocated_bytes - raw_children_sum)
+        if direct_net >= min_opt_bytes or not top_children:
+            top_children.append(
+                {
+                    "path": f"{key} (direct files)" if top_children else key,
+                    "size_bytes": direct_net if top_children else net_bytes,
+                    "size_human": format_bytes(
+                        direct_net if top_children else net_bytes
+                    ),
+                    "age_days": None,
+                    "stale": False,
+                }
+            )
+
+        if acc.spec.informational_only:
+            informational_ids.add(acc.spec.opt_id)
+
+        optimizations.append(
+            {
+                "id": acc.spec.opt_id,
+                "category": acc.spec.category,
+                "title": acc.spec.title,
+                "safety": acc.spec.safety,
+                "reclaimable_bytes": net_bytes,
+                "reclaimable_human": format_bytes(net_bytes),
+                "exact_size_known": True,
+                "item_count": net_files or len(top_children),
+                "detail": acc.spec.detail,
+                "inspect_command": acc.spec.inspect_command,
+                "cleanup_command": acc.spec.cleanup_command,
+                "paths": top_children,
+            }
+        )
+        covered_paths.add(key)
+        explained_items.append((key, net_bytes))
+
+    # 3. Docker live reclaimable (when Docker VM wasn't already reported)
+    if docker_rows and not any(o["id"] == "docker_vm_data" for o in optimizations):
+        reclaim_total = sum(r["reclaimable_bytes"] for r in docker_rows)
+        if reclaim_total >= min_opt_bytes:
+            rows_summary = "; ".join(
+                f"{r['type']}: {r['reclaimable_str']} of {r['size_str']}"
+                for r in docker_rows
+                if r["reclaimable_bytes"] > 0
+            )
+            optimizations.append(
+                {
+                    "id": "docker_live_reclaimable",
+                    "category": "containers_vms",
+                    "title": "Docker Images, Containers & Build Cache",
+                    "safety": "review",
+                    "reclaimable_bytes": reclaim_total,
+                    "reclaimable_human": format_bytes(reclaim_total),
+                    "exact_size_known": True,
+                    "item_count": len(docker_rows),
+                    "detail": f"Reclaimable Docker storage reported by daemon: {rows_summary}.",
+                    "inspect_command": "docker system df -v",
+                    "cleanup_command": "docker system prune --all --volumes && docker builder prune --all",
+                    "paths": [],
+                }
+            )
+
+    # 4. APFS local Time Machine snapshots (NEVER recommend deleting com.apple.os.update-*)
+    if apfs_info and apfs_info["time_machine_snapshots"]:
+        tm_list = apfs_info["time_machine_snapshots"]
+        optimizations.append(
+            {
+                "id": "apfs_timemachine_snapshots",
+                "category": "apfs_snapshots",
+                "title": f"APFS Local Time Machine Snapshots ({len(tm_list)})",
+                "safety": "safe",
+                "reclaimable_bytes": 0,
+                "reclaimable_human": "varies (APFS shared blocks)",
+                "exact_size_known": False,
+                "item_count": len(tm_list),
+                "detail": (
+                    "Local Time Machine snapshots hold onto deleted blocks until thinned or expired. "
+                    "Active OS update snapshots (if any) are excluded and left untouched."
+                ),
+                "inspect_command": "tmutil listlocalsnapshots /",
+                "cleanup_command": "sudo tmutil thinlocalsnapshots / 10000000000 4",
+                "paths": [
+                    {
+                        "path": snap,
+                        "size_bytes": 0,
+                        "size_human": "varies",
+                        "age_days": None,
+                        "stale": False,
+                    }
+                    for snap in tm_list[:10]
+                ],
+            }
+        )
+
+    # 5. Project build artifacts grouped by kind
+    artifacts_by_kind: dict[str, list[ArtifactAcc]] = {}
+    for art in scan.artifact_accs:
+        if art.allocated_bytes > 0:
+            artifacts_by_kind.setdefault(art.kind, []).append(art)
+
+    for kind, instances in artifacts_by_kind.items():
+        total_kind = sum(i.allocated_bytes for i in instances)
+        if total_kind < min_opt_bytes:
+            continue
+        instances.sort(key=lambda i: (-i.allocated_bytes, i.path))
+        stale_instances = [
+            i
+            for i in instances
+            if (now - i.newest_mtime) / 86400.0 >= config.stale_days
+        ]
+        stale_bytes = sum(i.allocated_bytes for i in stale_instances)
+        title, safety, base_detail = ARTIFACT_METADATA.get(
+            kind, (f"Build Artifacts ({kind})", "safe", "Regenerable build directories.")
+        )
+        detail = (
+            f"{base_detail} Found {len(instances)} directories "
+            f"({len(stale_instances)} stale >= {config.stale_days}d totaling {format_bytes(stale_bytes)})."
+        )
+        paths_out: list[OptimizationPathDict] = []
+        for inst in instances[:12]:
+            _, age_days = format_age(inst.newest_mtime, now)
+            paths_out.append(
+                {
+                    "path": inst.path,
+                    "size_bytes": inst.allocated_bytes,
+                    "size_human": format_bytes(inst.allocated_bytes),
+                    "age_days": age_days,
+                    "stale": age_days >= config.stale_days,
+                }
+            )
+            covered_paths.add(inst.path)
+            explained_items.append((inst.path, inst.allocated_bytes))
+        for inst in instances[12:]:
+            covered_paths.add(inst.path)
+            explained_items.append((inst.path, inst.allocated_bytes))
+
+        optimizations.append(
+            {
+                "id": f"artifact_{kind}",
+                "category": "build_artifacts",
+                "title": title,
+                "safety": safety,
+                "reclaimable_bytes": total_kind,
+                "reclaimable_human": format_bytes(total_kind),
+                "exact_size_known": True,
+                "item_count": len(instances),
+                "detail": detail,
+                "inspect_command": None,
+                "cleanup_command": None,
+                "paths": paths_out,
+            }
+        )
+
+    # 6. Large installers (.dmg / .pkg / .iso / .mpkg)
+    if scan.installers:
+        inst_total = sum(f["allocated_bytes"] for f in scan.installers)
+        if inst_total >= min_opt_bytes:
+            optimizations.append(
+                {
+                    "id": "large_installers",
+                    "category": "installers",
+                    "title": f"Disk Images & Installer Packages ({len(scan.installers)})",
+                    "safety": "review",
+                    "reclaimable_bytes": inst_total,
+                    "reclaimable_human": format_bytes(inst_total),
+                    "exact_size_known": True,
+                    "item_count": len(scan.installers),
+                    "detail": "Large .dmg/.pkg/.iso/.mpkg files that are often unnecessary after installation.",
+                    "inspect_command": None,
+                    "cleanup_command": None,
+                    "paths": [
+                        {
+                            "path": f["path"],
+                            "size_bytes": f["allocated_bytes"],
+                            "size_human": f["allocated_human"],
+                            "age_days": f["age_days"],
+                            "stale": f["age_days"] >= config.stale_days,
+                        }
+                        for f in scan.installers[:15]
+                    ],
+                }
+            )
+
+    # 7. Verified duplicate large files
+    if dupe_groups:
+        dupe_reclaim = sum(g["reclaimable_bytes"] for g in dupe_groups)
+        optimizations.append(
+            {
+                "id": "duplicate_large_files",
+                "category": "duplicates",
+                "title": f"Duplicate Large Files ({len(dupe_groups)} groups)",
+                "safety": "review",
+                "reclaimable_bytes": dupe_reclaim,
+                "reclaimable_human": format_bytes(dupe_reclaim),
+                "exact_size_known": True,
+                "item_count": sum(g["count"] - 1 for g in dupe_groups),
+                "detail": "Byte-identical files verified with SHA-256; keeping one copy frees the rest.",
+                "inspect_command": None,
+                "cleanup_command": None,
+                "paths": [
+                    {
+                        "path": f"{g['paths'][0]} (and {g['count'] - 1} duplicate(s))",
+                        "size_bytes": g["reclaimable_bytes"],
+                        "size_human": g["reclaimable_human"],
+                        "age_days": None,
+                        "stale": False,
+                    }
+                    for g in dupe_groups[:10]
+                ],
+            }
+        )
+
+    # 8. Stale large files (excluding files already listed under installers or watched caches)
+    installer_set = {f["path"] for f in scan.installers}
+    filtered_stale = [
+        f
+        for f in scan.stale_large_files
+        if f["path"] not in installer_set
+        and not any(is_within(f["path"], cp) for cp in covered_paths)
+    ]
+    if filtered_stale:
+        stale_total = sum(f["allocated_bytes"] for f in filtered_stale)
+        if stale_total >= min_opt_bytes:
+            stale_thresh = (
+                config.stale_days
+                if config.stale_days_explicit
+                else max(config.stale_days, 180)
+            )
+            optimizations.append(
+                {
+                    "id": "stale_large_files",
+                    "category": "stale_files",
+                    "title": f"Stale Large Files (>= {stale_thresh}d untouched)",
+                    "safety": "review",
+                    "reclaimable_bytes": stale_total,
+                    "reclaimable_human": format_bytes(stale_total),
+                    "exact_size_known": True,
+                    "item_count": len(filtered_stale),
+                    "detail": "Large files untouched for a long time outside system directories and known caches.",
+                    "inspect_command": None,
+                    "cleanup_command": None,
+                    "paths": [
+                        {
+                            "path": f["path"],
+                            "size_bytes": f["allocated_bytes"],
+                            "size_human": f["allocated_human"],
+                            "age_days": f["age_days"],
+                            "stale": True,
+                        }
+                        for f in filtered_stale[:15]
+                    ],
+                }
+            )
+
+    optimizations.sort(
+        key=lambda o: (
+            0 if o["exact_size_known"] else 1,
+            -o["reclaimable_bytes"],
+            SAFETY_ORDER.get(o["safety"], 9),
+            o["title"],
+        )
+    )
+    return optimizations, covered_paths, explained_items, informational_ids
+
+
+def _explained_bytes_under(
+    dir_path: str, explained_items: list[tuple[str, int]]
+) -> int:
+    total = 0
+    for item_path, item_bytes in explained_items:
+        if item_path != dir_path and is_within(item_path, dir_path):
+            total += item_bytes
+    return total
+
+
+def serialize_tree(
+    node: DirNode,
+    scanned_bytes: int,
+    max_depth: int,
+    min_dir_bytes: int,
+    covered_paths: set[str],
+    explained_items: list[tuple[str, int]],
+    unclassified_out: list[dict[str, Any]],
+) -> TreeNodeDict:
+    """Prune tree cleanly to significant branches while keeping totals reconciled."""
+    threshold = max(min_dir_bytes, int(scanned_bytes * 0.005))
+    unclass_threshold = max(min_dir_bytes, int(scanned_bytes * 0.02))
+    max_children = 15 if node.depth == 0 else 10
+
+    sorted_children = sorted(
+        node.children.values(),
+        key=lambda c: (-c.total_allocated, c.name.lower()),
+    )
+
+    kept_children: list[TreeNodeDict] = []
+    other_bytes = node.direct_allocated
+    other_count = node.direct_files
+
+    if node.depth < max_depth and not node.is_package:
+        for child in sorted_children:
+            if (
+                len(kept_children) < max_children
+                and child.total_allocated >= threshold
+            ):
+                kept_children.append(
+                    serialize_tree(
+                        child,
+                        scanned_bytes,
+                        max_depth,
+                        min_dir_bytes,
+                        covered_paths,
+                        explained_items,
+                        unclassified_out,
+                    )
+                )
+            else:
+                other_bytes += child.total_allocated
+                other_count += child.total_files
+    else:
+        for child in sorted_children:
+            other_bytes += child.total_allocated
+            other_count += child.total_files
+
+    is_sys_core = (
+        node.path in ("/System", "/usr", "/bin", "/sbin", "/Library/Apple")
+        or is_within(node.path, "/System")
+        or is_within(node.path, "/usr")
+    )
+    is_covered = any(is_within(node.path, kp) for kp in covered_paths)
+    explained = _explained_bytes_under(node.path, explained_items)
+    unexplained = max(0, node.total_allocated - explained)
+
+    unclassified = (
+        node.depth > 0
+        and not is_sys_core
+        and not is_covered
+        and unexplained >= unclass_threshold
+    )
+
+    if unclassified:
+        # Surface deepest unexplained branches so AI doesn't just point at /Users.
+        has_major_unclassified_child = any(
+            c["unclassified"]
+            and (
+                max(0, c["size_bytes"] - _explained_bytes_under(c["path"], explained_items))
+                >= int(unexplained * 0.65)
+            )
+            for c in kept_children
+        )
+        if not has_major_unclassified_child:
+            unclassified_out.append(
+                {
+                    "path": node.path,
+                    "allocated_bytes": node.total_allocated,
+                    "allocated_human": format_bytes(node.total_allocated),
+                    "unexplained_bytes": unexplained,
+                    "unexplained_human": format_bytes(unexplained),
+                    "percent_of_scanned": round(
+                        (node.total_allocated / scanned_bytes) * 100.0, 1
+                    )
+                    if scanned_bytes > 0
+                    else 0.0,
+                    "file_count": node.total_files,
+                }
+            )
+
+    pct = (
+        round((node.total_allocated / scanned_bytes) * 100.0, 1)
+        if scanned_bytes > 0
+        else 0.0
+    )
+    return {
+        "name": node.name,
+        "path": node.path,
+        "size_bytes": node.total_allocated,
+        "size_human": format_bytes(node.total_allocated),
+        "logical_bytes": node.total_logical,
+        "percent_of_scanned": pct,
+        "file_count": node.total_files,
+        "is_package": node.is_package,
+        "unclassified": unclassified,
+        "other_bytes": other_bytes,
+        "other_human": format_bytes(other_bytes),
+        "other_count": other_count,
+        "children": kept_children,
+    }
+
+
+def _disk_pressure_level(used_percent: float) -> str:
+    if used_percent >= 90.0:
+        return "critical"
+    if used_percent >= 80.0:
+        return "high"
+    if used_percent >= 65.0:
+        return "moderate"
+    return "healthy"
+
+
+def build_report(
+    target: TargetSpec,
+    config: ScanConfig,
+    scan: ScanResult,
+    duration_seconds: float,
+    now: Optional[float] = None,
+) -> ReportDict:
+    report_now = time.time() if now is None else now
+    system_notes: list[str] = []
+
+    try:
+        total_bytes, used_bytes, free_bytes = _statvfs_metrics(target.stat_path)
+    except OSError:
+        total_bytes = scan.scanned_allocated_bytes
+        used_bytes = scan.scanned_allocated_bytes
+        free_bytes = 0
+
+    disk_info: dict[str, Any] = {}
+    apfs_info: Optional[ApfsInfo] = None
+    docker_rows: list[DockerRow] = []
+    macos_version: Optional[str] = None
+    fs_type = "unknown"
+    device_node = ""
+    purgeable_bytes: Optional[int] = None
+    vol_name = target.display_name
+
+    if not config.no_system_checks:
+        if target.is_darwin:
+            check_mount = (
+                target.stat_path
+                if os.path.ismount(target.stat_path)
+                else _mount_point_for(target.stat_path)
+            )
+            macos_version = collect_macos_version(system_notes)
+            disk_info = collect_diskutil_info(check_mount, system_notes)
+            if disk_info:
+                fs_type = str(disk_info.get("FilesystemType") or "unknown")
+                device_node = str(disk_info.get("DeviceNode") or "")
+                dev_id = str(disk_info.get("DeviceIdentifier") or "")
+                if target.kind != "boot" and disk_info.get("VolumeName"):
+                    vol_name = str(disk_info["VolumeName"])
+                c_total = disk_info.get("APFSContainerSize") or disk_info.get("TotalSize")
+                c_free = (
+                    disk_info.get("APFSContainerFree")
+                    if "APFSContainerFree" in disk_info
+                    else disk_info.get("FreeSpace")
+                )
+                if isinstance(c_total, int) and not isinstance(c_total, bool) and c_total > 0:
+                    total_bytes = c_total
+                if isinstance(c_free, int) and not isinstance(c_free, bool) and c_free >= 0:
+                    free_bytes = c_free
+                    used_bytes = max(0, total_bytes - free_bytes)
+                raw_purge = disk_info.get("PurgeableSpace")
+                if isinstance(raw_purge, int) and not isinstance(raw_purge, bool) and raw_purge > 0:
+                    purgeable_bytes = raw_purge
+                if fs_type.lower() == "apfs":
+                    apfs_info = collect_apfs_info(target, dev_id, system_notes)
+        else:
+            for vol in list_volumes(run_system_checks=False, is_darwin=False):
+                if is_within(target.scan_path, vol["mount_point"]):
+                    fs_type = vol["filesystem"]
+                    device_node = vol["device"]
+                    if target.kind != "directory":
+                        vol_name = vol["name"]
+                    break
+        docker_rows = collect_docker_info(system_notes)
+
+    excluded_sys_paths = (
+        measure_excluded_system_paths(target, apfs_info is not None)
+        if not config.no_system_checks
+        else []
+    )
+
+    used_pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+    sibling_bytes = apfs_info["sibling_volumes_bytes"] if apfs_info else 0
+    excluded_sys_bytes = sum(int(x["allocated_bytes"]) for x in excluded_sys_paths)
+
+    if target.kind == "directory":
+        # Directory scans measure a subset of the volume; don't mislabel the rest of the disk as unaccounted.
+        unaccounted_bytes = 0
+        clone_overlap_bytes = 0
+    else:
+        accounted = scan.scanned_allocated_bytes + sibling_bytes + excluded_sys_bytes
+        if used_bytes >= accounted:
+            unaccounted_bytes = used_bytes - accounted
+            clone_overlap_bytes = 0
+        else:
+            unaccounted_bytes = 0
+            clone_overlap_bytes = accounted - used_bytes
+
+    dupe_groups = (
+        []
+        if config.no_dupes
+        else find_duplicate_groups(scan.dupe_candidates, max_groups=20)
+    )
+
+    optimizations, covered_paths, explained_items, informational_ids = _build_optimizations(
+        config, scan, apfs_info, docker_rows, dupe_groups, report_now
+    )
+
+    unclassified_hotspots: list[dict[str, Any]] = []
+    space_tree = serialize_tree(
+        scan.root_node,
+        scan.scanned_allocated_bytes,
+        config.max_depth,
+        config.min_dir_bytes,
+        covered_paths,
+        explained_items,
+        unclassified_hotspots,
+    )
+    unclassified_hotspots.sort(key=lambda h: (-int(h["unexplained_bytes"]), h["path"]))
+    unclassified_hotspots = unclassified_hotspots[:10]
+
+    file_categories: list[CategoryStatDict] = []
+    for cat in CATEGORY_ORDER:
+        alloc_b, logic_b, count = scan.category_stats[cat]
+        if count == 0 and alloc_b == 0:
+            continue
+        pct = (
+            round((alloc_b / scan.scanned_allocated_bytes) * 100.0, 1)
+            if scan.scanned_allocated_bytes > 0
+            else 0.0
+        )
+        file_categories.append(
+            {
+                "category": cat,
+                "allocated_bytes": alloc_b,
+                "allocated_human": format_bytes(alloc_b),
+                "logical_bytes": logic_b,
+                "percent_of_scanned": pct,
+                "file_count": count,
+            }
+        )
+    file_categories.sort(key=lambda c: (-c["allocated_bytes"], c["category"]))
+
+    age_distribution: list[AgeBucketDict] = []
+    for key, _, _ in AGE_BUCKETS:
+        alloc_b, count = scan.age_stats[key]
+        pct = (
+            round((alloc_b / scan.scanned_allocated_bytes) * 100.0, 1)
+            if scan.scanned_allocated_bytes > 0
+            else 0.0
+        )
+        age_distribution.append(
+            {
+                "bucket": key,
+                "label": AGE_BUCKET_LABELS[key],
+                "allocated_bytes": alloc_b,
+                "allocated_human": format_bytes(alloc_b),
+                "percent_of_scanned": pct,
+                "file_count": count,
+            }
+        )
+
+    reclaim_by_safety: dict[str, dict[str, Union[int, str]]] = {}
+    for tier in ("safe", "review", "caution"):
+        tier_bytes = sum(
+            o["reclaimable_bytes"]
+            for o in optimizations
+            if o["safety"] == tier
+            and o["exact_size_known"]
+            and o["id"] not in informational_ids
+        )
+        reclaim_by_safety[tier] = {
+            "bytes": tier_bytes,
+            "human": format_bytes(tier_bytes),
+        }
+
+    diagnosis: list[str] = []
+    if target.kind != "directory" and unaccounted_bytes > max(
+        1000 * 1000 * 1000, int(used_bytes * 0.05)
+    ):
+        if apfs_info and apfs_info["snapshots"]:
+            diagnosis.append(
+                f"APFS local snapshots ({len(apfs_info['snapshots'])} detected) hold blocks freed by deleted files."
+            )
+        if scan.permission_denied_count > 0:
+            diagnosis.append(
+                f"{scan.permission_denied_count} permission-denied path(s) could not be measured (run with sudo or grant Full Disk Access to terminal)."
+            )
+        if purgeable_bytes:
+            diagnosis.append(
+                f"macOS reports {format_bytes(purgeable_bytes)} of purgeable space (caches/snapshots cleared automatically under pressure)."
+            )
+        if sibling_bytes > 0:
+            diagnosis.append(
+                f"APFS sibling volumes (VM/Preboot/Recovery/other volumes) consume {format_bytes(sibling_bytes)} in the same container."
+            )
+        if not diagnosis:
+            diagnosis.append(
+                "Unaccounted space is typically held by hidden APFS snapshots, restricted system/user folders, or open-unlinked files."
+            )
+    elif clone_overlap_bytes > 100 * 1000 * 1000:
+        diagnosis.append(
+            f"Scanned file blocks exceed volume usage by {format_bytes(clone_overlap_bytes)}, indicating APFS copy-on-write clones or transparent filesystem compression sharing blocks."
+        )
+
+    follow_ups: list[str] = []
+    for hotspot in unclassified_hotspots[:4]:
+        follow_ups.append(
+            f"disk-space {json.dumps(hotspot['path'])} --depth {min(config.max_depth + 2, 6)} --format ai"
+        )
+    if apfs_info and apfs_info["time_machine_snapshots"]:
+        follow_ups.append("tmutil listlocalsnapshots /")
+    if docker_rows:
+        follow_ups.append("docker system df -v")
+    if scan.permission_denied_count > 0 and target.is_darwin:
+        follow_ups.append(
+            f"sudo disk-space {json.dumps(target.scan_path)} --format ai"
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": datetime.datetime.fromtimestamp(
+            report_now, tz=datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hostname": platform.node() or "unknown",
+        "os": f"{platform.system()} {platform.release()}",
+        "scan_duration_seconds": round(duration_seconds, 2),
+        "scan_config": {
+            "top_n": config.top_n,
+            "max_depth": config.max_depth,
+            "min_dir_bytes": config.min_dir_bytes,
+            "min_file_bytes": config.min_file_bytes,
+            "stale_days": config.stale_days,
+            "dupe_min_bytes": config.dupe_min_bytes,
+            "dupes_enabled": not config.no_dupes,
+        },
+        "volume": {
+            "target_input": target.raw_input,
+            "scan_path": target.scan_path,
+            "stat_path": target.stat_path,
+            "kind": target.kind,
+            "name": vol_name,
+            "filesystem": fs_type,
+            "device": device_node,
+            "macos_version": macos_version,
+            "total_bytes": total_bytes,
+            "total_human": format_bytes(total_bytes),
+            "used_bytes": used_bytes,
+            "used_human": format_bytes(used_bytes),
+            "free_bytes": free_bytes,
+            "free_human": format_bytes(free_bytes),
+            "used_percent": used_pct,
+            "purgeable_bytes": purgeable_bytes,
+            "purgeable_human": format_bytes(purgeable_bytes)
+            if purgeable_bytes is not None
+            else None,
+            "scanned_allocated_bytes": scan.scanned_allocated_bytes,
+            "scanned_allocated_human": format_bytes(scan.scanned_allocated_bytes),
+            "scanned_logical_bytes": scan.scanned_logical_bytes,
+            "scanned_logical_human": format_bytes(scan.scanned_logical_bytes),
+            "files_scanned": scan.files_scanned,
+            "dirs_scanned": scan.dirs_scanned,
+            "symlinks_skipped": scan.symlinks_skipped,
+            "hardlinks_deduped": scan.hardlinks_deduped,
+            "hardlink_saved_bytes": scan.hardlink_saved_bytes,
+            "dataless_files_count": scan.dataless_files_count,
+            "dataless_logical_bytes": scan.dataless_logical_bytes,
+            "dataless_logical_human": format_bytes(scan.dataless_logical_bytes),
+            "unaccounted_bytes": unaccounted_bytes,
+            "unaccounted_human": format_bytes(unaccounted_bytes),
+            "clone_or_compression_overlap_bytes": clone_overlap_bytes,
+            "clone_or_compression_overlap_human": format_bytes(clone_overlap_bytes),
+            "apfs": apfs_info,
+            "docker": docker_rows,
+            "excluded_system_paths": excluded_sys_paths,
+        },
+        "space_tree": space_tree,
+        "optimizations": optimizations,
+        "largest_files": scan.largest_files,
+        "file_categories": file_categories,
+        "age_distribution": age_distribution,
+        "duplicate_groups": dupe_groups,
+        "access_issues": {
+            "permission_denied_count": scan.permission_denied_count,
+            "other_error_count": scan.other_error_count,
+            "sample_paths": scan.sample_error_paths,
+            "system_notes": system_notes,
+        },
+        "ai_analysis_hints": {
+            "disk_pressure": _disk_pressure_level(used_pct),
+            "reclaimable_by_safety": reclaim_by_safety,
+            "unclassified_hotspots": unclassified_hotspots,
+            "unaccounted_space_diagnosis": diagnosis,
+            "recommended_follow_ups": follow_ups,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Output formatters: text, json, ai
+# ---------------------------------------------------------------------------
+
+
+def _style(text: str, code: str, use_color: bool) -> str:
+    if not use_color:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _progress_bar(percent: float, width: int = 24) -> str:
+    clamped = max(0.0, min(100.0, percent))
+    filled = int(round((clamped / 100.0) * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def format_volumes_list(
+    volumes: list[VolumeListing], fmt: str, use_color: bool
+) -> str:
+    if fmt == "json":
+        return json.dumps({"volumes": volumes}, indent=2) + "\n"
+    if fmt == "ai":
+        lines = [
+            "# Available Mounted Volumes",
+            "",
+            "| Name | Kind | Mount Point | Filesystem | Used | Free | Total | Used % |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for v in volumes:
+            lines.append(
+                f"| {v['name']} | {v['kind']} | `{v['mount_point']}` | {v['filesystem']} | "
+                f"{v['used_human']} | {v['free_human']} | {v['total_human']} | {v['used_percent']:.1f}% |"
+            )
+        return "\n".join(lines) + "\n"
+
+    lines = [_style("Mounted Volumes", "1;36", use_color), ""]
+    if not volumes:
+        lines.append("  No mounted volumes detected.")
+        return "\n".join(lines) + "\n"
+    for v in volumes:
+        tag = f"[{v['kind']}]"
+        lines.append(
+            f"  {_style(v['name'], '1', use_color)} {tag:<10} "
+            f"{v['mount_point']} ({v['filesystem']})"
+        )
+        bar = _progress_bar(v["used_percent"])
+        lines.append(
+            f"    {bar} {v['used_percent']:.1f}% used  "
+            f"({v['used_human']} used / {v['free_human']} free / {v['total_human']} total)"
+        )
+    lines.append("")
+    lines.append("Run `disk-space <mount_point_or_name>` to analyze a volume.")
+    return "\n".join(lines) + "\n"
+
+
+def _render_text_tree(
+    node: TreeNodeDict,
+    prefix: str,
+    is_last: bool,
+    is_root: bool,
+    lines: list[str],
+    use_color: bool,
+) -> None:
+    tags: list[str] = []
+    if node["is_package"]:
+        tags.append("bundle")
+    if node["unclassified"]:
+        tags.append("unclassified")
+    tag_str = f" [{' '.join(tags)}]" if tags else ""
+    label = (
+        f"{node['name']}  {node['size_human']} ({node['percent_of_scanned']:.1f}%, "
+        f"{node['file_count']:,} files){tag_str}"
+    )
+    if is_root:
+        lines.append(f"  {_style(label, '1', use_color)}")
+    else:
+        branch = "`-- " if is_last else "|-- "
+        lines.append(f"  {prefix}{branch}{label}")
+
+    child_prefix = "" if is_root else prefix + ("    " if is_last else "|   ")
+    children = node["children"]
+    has_other = bool(children) and node["other_bytes"] > 0
+    total_items = len(children) + (1 if has_other else 0)
+    for idx, child in enumerate(children):
+        last_item = idx == total_items - 1
+        _render_text_tree(child, child_prefix, last_item, False, lines, use_color)
+    if has_other:
+        lines.append(
+            f"  {child_prefix}`-- (other / direct files)  "
+            f"{node['other_human']} ({node['other_count']:,} files)"
+        )
+
+
+def format_text(report: ReportDict, use_color: bool) -> str:
+    vol = report["volume"]
+    hints = report["ai_analysis_hints"]
+    lines: list[str] = []
+
+    header = f"Disk Space Report: {vol['name']} ({vol['scan_path']})"
+    lines.append(_style(header, "1;36", use_color))
+    meta_bits = [
+        f"Kind: {vol['kind']}",
+        f"FS: {vol['filesystem']}",
+    ]
+    if vol["macos_version"]:
+        meta_bits.append(f"macOS: {vol['macos_version']}")
+    meta_bits.append(
+        f"Scanned: {vol['files_scanned']:,} files, {vol['dirs_scanned']:,} dirs in {report['scan_duration_seconds']:.2f}s"
+    )
+    lines.append("  " + " | ".join(meta_bits))
+    lines.append("")
+
+    # Capacity summary
+    lines.append(_style("Storage Overview", "1;34", use_color))
+    bar = _progress_bar(vol["used_percent"])
+    pressure_color = (
+        "1;31"
+        if hints["disk_pressure"] in ("critical", "high")
+        else ("1;33" if hints["disk_pressure"] == "moderate" else "1;32")
+    )
+    pressure_label = f"{vol['used_percent']:.1f}% used ({hints['disk_pressure']})"
+    lines.append(f"  {bar} {_style(pressure_label, pressure_color, use_color)}")
+    lines.append(
+        f"  Total: {vol['total_human']}  |  Used: {vol['used_human']}  |  Free: {vol['free_human']}"
+        + (f"  |  Purgeable: {vol['purgeable_human']}" if vol["purgeable_human"] else "")
+    )
+    lines.append(
+        f"  Scanned local footprint: {vol['scanned_allocated_human']} physical "
+        f"({vol['scanned_logical_human']} logical)"
+    )
+    if vol["dataless_files_count"] > 0:
+        lines.append(
+            f"  Cloud-evicted (dataless) files excluded: {vol['dataless_files_count']:,} files "
+            f"({vol['dataless_logical_human']} logical, 0 B local)"
+        )
+    if vol["hardlinks_deduped"] > 0:
+        lines.append(
+            f"  Hardlinks deduplicated: {vol['hardlinks_deduped']:,} "
+            f"(saved {format_bytes(vol['hardlink_saved_bytes'])} double-count)"
+        )
+    if vol["apfs"]:
+        apfs = vol["apfs"]
+        lines.append(
+            f"  APFS Container ({apfs['container_ref']}): {apfs['container_size_human']} ceiling, "
+            f"{apfs['container_free_human']} free, {apfs['sibling_volumes_human']} sibling volumes"
+        )
+        if apfs["snapshots"]:
+            lines.append(
+                f"  APFS Snapshots: {len(apfs['snapshots'])} total "
+                f"({len(apfs['time_machine_snapshots'])} Time Machine, "
+                f"{len(apfs['os_update_snapshots'])} sealed OS)"
+            )
+    if vol["unaccounted_bytes"] > 0:
+        lines.append(
+            f"  Unaccounted used space: {vol['unaccounted_human']}"
+        )
+    elif vol["clone_or_compression_overlap_bytes"] > 0:
+        lines.append(
+            f"  APFS clone/compression block sharing: {vol['clone_or_compression_overlap_human']}"
+        )
+    lines.append("")
+
+    # Reclaimable summary
+    rbs = hints["reclaimable_by_safety"]
+    lines.append(_style("Optimization Opportunities", "1;34", use_color))
+    lines.append(
+        f"  Estimated Reclaimable: "
+        f"{_style('safe ' + str(rbs['safe']['human']), '32', use_color)}  |  "
+        f"{_style('review ' + str(rbs['review']['human']), '33', use_color)}  |  "
+        f"{_style('caution ' + str(rbs['caution']['human']), '31', use_color)}"
+    )
+    opts = report["optimizations"]
+    if not opts:
+        lines.append("  No optimization targets exceeded the reporting threshold.")
+    else:
+        for idx, opt in enumerate(opts, 1):
+            s_color = (
+                "32"
+                if opt["safety"] == "safe"
+                else ("33" if opt["safety"] == "review" else "31")
+            )
+            tag = _style(f"[{opt['safety'].upper()}]", s_color, use_color)
+            lines.append(
+                f"  {idx:>2}. {tag} {_style(opt['title'], '1', use_color)} "
+                f"-- {opt['reclaimable_human']} ({opt['item_count']} items)"
+            )
+            lines.append(f"      {opt['detail']}")
+            if opt["paths"]:
+                sample = opt["paths"][:3]
+                for p in sample:
+                    stale_tag = " [stale]" if p["stale"] else ""
+                    lines.append(f"      - {p['path']} ({p['size_human']}{stale_tag})")
+                if len(opt["paths"]) > 3:
+                    lines.append(f"      ... and {len(opt['paths']) - 3} more")
+            if opt["inspect_command"]:
+                lines.append(f"      Inspect: {opt['inspect_command']}")
+            if opt["cleanup_command"]:
+                lines.append(f"      Clean:   {opt['cleanup_command']}")
+    lines.append("")
+
+    # Space tree
+    lines.append(_style("Directory Space Tree", "1;34", use_color))
+    tree_lines: list[str] = []
+    _render_text_tree(report["space_tree"], "", True, True, tree_lines, use_color)
+    lines.extend(tree_lines)
+    lines.append("")
+
+    # Largest files
+    if report["largest_files"]:
+        lines.append(
+            _style(f"Largest Files (top {len(report['largest_files'])})", "1;34", use_color)
+        )
+        for f in report["largest_files"]:
+            sparse_tag = " [sparse]" if f["is_sparse"] else ""
+            lines.append(
+                f"  {f['allocated_human']:>10}  {f['mtime_iso']} ({f['age_days']:>4}d)  "
+                f"{f['path']}{sparse_tag}"
+            )
+        lines.append("")
+
+    # Categories & Age
+    lines.append(_style("File Categories", "1;34", use_color))
+    for c in report["file_categories"]:
+        lines.append(
+            f"  {c['category']:<15} {c['allocated_human']:>10} "
+            f"({c['percent_of_scanned']:>5.1f}%)  {c['file_count']:>9,} files"
+        )
+    lines.append("")
+
+    lines.append(_style("File Age Distribution", "1;34", use_color))
+    for a in report["age_distribution"]:
+        lines.append(
+            f"  {a['label']:<15} {a['allocated_human']:>10} "
+            f"({a['percent_of_scanned']:>5.1f}%)  {a['file_count']:>9,} files"
+        )
+    lines.append("")
+
+    if report["duplicate_groups"]:
+        lines.append(_style("Verified Duplicate Large Files", "1;34", use_color))
+        for g in report["duplicate_groups"]:
+            lines.append(
+                f"  {g['reclaimable_human']} reclaimable ({g['count']}x {g['file_size_human']}, sha256:{g['sha256'][:12]})"
+            )
+            for p in g["paths"]:
+                lines.append(f"    - {p}")
+        lines.append("")
+
+    issues = report["access_issues"]
+    if (
+        issues["permission_denied_count"] > 0
+        or issues["other_error_count"] > 0
+        or hints["unaccounted_space_diagnosis"]
+    ):
+        lines.append(_style("Diagnostics & Visibility Notes", "1;34", use_color))
+        if issues["permission_denied_count"] > 0:
+            lines.append(
+                f"  Permission denied on {issues['permission_denied_count']} path(s) "
+                f"(sample: {', '.join(issues['sample_paths'][:5])})"
+            )
+        if issues["other_error_count"] > 0:
+            lines.append(f"  Other stat/read errors: {issues['other_error_count']}")
+        for diag in hints["unaccounted_space_diagnosis"]:
+            lines.append(f"  - {diag}")
+        lines.append("")
+
+    # AI Agent handoff tip
+    lines.append(_style("AI Agent Analysis (claude / agy)", "1;34", use_color))
+    quoted = json.dumps(vol["target_input"]) if vol["target_input"] != "/" else ""
+    target_arg = f" {quoted}" if quoted else ""
+    lines.append(
+        f'  disk-space{target_arg} --format ai | claude -p "Identify top savings and safe cleanup steps"'
+    )
+    lines.append(f"  disk-space{target_arg} --format json -o disk-report.json")
+    return "\n".join(lines) + "\n"
+
+
+def format_json(report: ReportDict) -> str:
+    return json.dumps(report, indent=2) + "\n"
+
+
+def _render_ai_tree(
+    node: TreeNodeDict, prefix: str, is_last: bool, is_root: bool, lines: list[str]
+) -> None:
+    tags: list[str] = []
+    if node["is_package"]:
+        tags.append("bundle")
+    if node["unclassified"]:
+        tags.append("unclassified")
+    tag_str = f" [{' '.join(tags)}]" if tags else ""
+    label = f"{node['name']}: {node['size_human']} ({node['percent_of_scanned']:.1f}%, {node['file_count']} files){tag_str}"
+    if is_root:
+        lines.append(label)
+    else:
+        branch = "`-- " if is_last else "|-- "
+        lines.append(f"{prefix}{branch}{label}")
+
+    child_prefix = "" if is_root else prefix + ("    " if is_last else "|   ")
+    children = node["children"]
+    has_other = bool(children) and node["other_bytes"] > 0
+    total_items = len(children) + (1 if has_other else 0)
+    for idx, child in enumerate(children):
+        _render_ai_tree(child, child_prefix, idx == total_items - 1, False, lines)
+    if has_other:
+        lines.append(
+            f"{child_prefix}`-- (other/direct): {node['other_human']} ({node['other_count']} files)"
+        )
+
+
+def format_ai(report: ReportDict) -> str:
+    vol = report["volume"]
+    hints = report["ai_analysis_hints"]
+    rbs = hints["reclaimable_by_safety"]
+    lines: list[str] = []
+
+    lines.append(f"# Disk Space Analysis Report: {vol['name']} (`{vol['scan_path']}`)")
+    lines.append("")
+    lines.append(
+        f"- **Generated**: {report['generated_at']} | **Host**: `{report['hostname']}` ({report['os']}) | "
+        f"**Scan Duration**: {report['scan_duration_seconds']:.2f}s"
+    )
+    lines.append(
+        f"- **Schema Version**: `{report['schema_version']}` | **Units**: Decimal SI (1 GB = 1,000,000,000 B); exact byte counts provided in parentheses for key totals"
+    )
+    lines.append("")
+
+    lines.append("## Volume & Pressure Summary")
+    lines.append("")
+    lines.append("| Metric | Value | Exact Bytes |")
+    lines.append("| --- | --- | ---: |")
+    lines.append(f"| Target / Kind | `{vol['scan_path']}` ({vol['kind']}) | - |")
+    lines.append(
+        f"| Filesystem / Device | {vol['filesystem']} (`{vol['device'] or 'unknown'}`) | - |"
+    )
+    lines.append(
+        f"| Disk Pressure | **{hints['disk_pressure']}** ({vol['used_percent']:.1f}% used) | - |"
+    )
+    lines.append(f"| Volume Total | {vol['total_human']} | {vol['total_bytes']:,} |")
+    lines.append(f"| Volume Used | {vol['used_human']} | {vol['used_bytes']:,} |")
+    lines.append(f"| Volume Free | {vol['free_human']} | {vol['free_bytes']:,} |")
+    if vol["purgeable_bytes"] is not None:
+        lines.append(
+            f"| macOS Purgeable | {vol['purgeable_human']} | {vol['purgeable_bytes']:,} |"
+        )
+    lines.append(
+        f"| Scanned Physical Footprint | {vol['scanned_allocated_human']} ({vol['files_scanned']:,} files, {vol['dirs_scanned']:,} dirs) | {vol['scanned_allocated_bytes']:,} |"
+    )
+    lines.append(
+        f"| Scanned Logical Size | {vol['scanned_logical_human']} | {vol['scanned_logical_bytes']:,} |"
+    )
+    lines.append(
+        f"| Safe Reclaimable Total | {rbs['safe']['human']} | {int(rbs['safe']['bytes']):,} |"
+    )
+    lines.append(
+        f"| Review Reclaimable Total | {rbs['review']['human']} | {int(rbs['review']['bytes']):,} |"
+    )
+    lines.append(
+        f"| Caution Reclaimable Total | {rbs['caution']['human']} | {int(rbs['caution']['bytes']):,} |"
+    )
+    if vol["unaccounted_bytes"] > 0:
+        lines.append(
+            f"| Unaccounted Used Space | {vol['unaccounted_human']} | {vol['unaccounted_bytes']:,} |"
+        )
+    if vol["clone_or_compression_overlap_bytes"] > 0:
+        lines.append(
+            f"| APFS Clone/Compression Overlap | {vol['clone_or_compression_overlap_human']} | {vol['clone_or_compression_overlap_bytes']:,} |"
+        )
+    lines.append("")
+
+    if vol["apfs"]:
+        apfs = vol["apfs"]
+        lines.append("### APFS Container & Snapshots")
+        lines.append(
+            f"- Container `{apfs['container_ref']}`: {apfs['container_size_human']} ceiling, "
+            f"{apfs['container_free_human']} free, sibling volumes {apfs['sibling_volumes_human']}"
+        )
+        for av in apfs["volumes"]:
+            roles = ", ".join(av["roles"]) or "none"
+            lines.append(
+                f"  - `{av['device_id']}` ({av['name']}, roles: {roles}): {av['capacity_in_use_human']}"
+            )
+        if apfs["snapshots"]:
+            lines.append(
+                f"- Snapshots: {len(apfs['time_machine_snapshots'])} Time Machine, "
+                f"{len(apfs['os_update_snapshots'])} OS update (do not delete)"
+            )
+        lines.append("")
+
+    if vol["docker"]:
+        lines.append("### Docker Storage (`docker system df`)")
+        lines.append("| Type | Total | Active | Size | Reclaimable |")
+        lines.append("| --- | ---: | ---: | ---: | ---: |")
+        for row in vol["docker"]:
+            lines.append(
+                f"| {row['type']} | {row['total_count']} | {row['active']} | {row['size_str']} | {row['reclaimable_str']} |"
+            )
+        lines.append("")
+
+    lines.append("## Prioritized Optimization Opportunities")
+    lines.append("")
+    if not report["optimizations"]:
+        lines.append("No optimization opportunities exceeded the reporting threshold.")
+        lines.append("")
+    else:
+        for idx, opt in enumerate(report["optimizations"], 1):
+            lines.append(
+                f"### {idx}. [{opt['safety'].upper()}] {opt['title']} — {opt['reclaimable_human']}"
+            )
+            lines.append(
+                f"- **ID**: `{opt['id']}` | **Category**: `{opt['category']}` | **Items**: {opt['item_count']}"
+            )
+            lines.append(f"- **Details**: {opt['detail']}")
+            if opt["inspect_command"]:
+                lines.append(f"- **Inspect**: `{opt['inspect_command']}`")
+            if opt["cleanup_command"]:
+                lines.append(f"- **Cleanup**: `{opt['cleanup_command']}`")
+            if opt["paths"]:
+                lines.append("- **Top Paths**:")
+                for p in opt["paths"][:8]:
+                    extra = f", {p['age_days']}d" if p["age_days"] is not None else ""
+                    stale_str = ", stale" if p["stale"] else ""
+                    lines.append(f"  - `{p['path']}` ({p['size_human']}{extra}{stale_str})")
+            lines.append("")
+
+    lines.append("## Directory Space Tree")
+    lines.append("")
+    lines.append("```text")
+    tree_lines: list[str] = []
+    _render_ai_tree(report["space_tree"], "", True, True, tree_lines)
+    lines.extend(tree_lines)
+    lines.append("```")
+    lines.append("")
+
+    lines.append("## Unclassified Hotspots")
+    lines.append("")
+    if not hints["unclassified_hotspots"]:
+        lines.append("No major unexplained directory hotspots detected.")
+    else:
+        lines.append("| Path | Total Size | Unexplained Size | % Scanned | Files |")
+        lines.append("| --- | ---: | ---: | ---: | ---: |")
+        for hs in hints["unclassified_hotspots"]:
+            lines.append(
+                f"| `{hs['path']}` | {hs['allocated_human']} | {hs['unexplained_human']} | "
+                f"{hs['percent_of_scanned']:.1f}% | {hs['file_count']:,} |"
+            )
+    lines.append("")
+
+    lines.append("## Largest Files")
+    lines.append("")
+    if not report["largest_files"]:
+        lines.append("No files scanned.")
+    else:
+        lines.append("| Size | Logical | Modified (Age) | Category | Path |")
+        lines.append("| ---: | ---: | --- | --- | --- |")
+        for f in report["largest_files"]:
+            sparse_note = " (sparse)" if f["is_sparse"] else ""
+            lines.append(
+                f"| {f['allocated_human']} | {f['logical_human']}{sparse_note} | "
+                f"{f['mtime_iso']} ({f['age_days']}d) | {f['category']} | `{f['path']}` |"
+            )
+    lines.append("")
+
+    lines.append("## File Categories & Age Distribution")
+    lines.append("")
+    lines.append("| Category | Allocated | % Scanned | Files |")
+    lines.append("| --- | ---: | ---: | ---: |")
+    for c in report["file_categories"]:
+        lines.append(
+            f"| {c['category']} | {c['allocated_human']} | {c['percent_of_scanned']:.1f}% | {c['file_count']:,} |"
+        )
+    lines.append("")
+    lines.append("| Age Bucket | Allocated | % Scanned | Files |")
+    lines.append("| --- | ---: | ---: | ---: |")
+    for a in report["age_distribution"]:
+        lines.append(
+            f"| {a['label']} | {a['allocated_human']} | {a['percent_of_scanned']:.1f}% | {a['file_count']:,} |"
+        )
+    lines.append("")
+
+    if report["duplicate_groups"]:
+        lines.append("## Verified Duplicate Large Files")
+        lines.append("")
+        for g in report["duplicate_groups"]:
+            lines.append(
+                f"- **{g['reclaimable_human']} reclaimable** ({g['count']} copies x {g['file_size_human']}, `sha256:{g['sha256'][:16]}`):"
+            )
+            for p in g["paths"]:
+                lines.append(f"  - `{p}`")
+        lines.append("")
+
+    lines.append("## Visibility Gaps & Caveats")
+    lines.append("")
+    issues = report["access_issues"]
+    lines.append(
+        f"- Permission denied paths: {issues['permission_denied_count']} | Other I/O errors: {issues['other_error_count']}"
+    )
+    if issues["sample_paths"]:
+        sample_paths_str = ", ".join(f"`{p}`" for p in issues["sample_paths"][:8])
+        lines.append(f"- Sample inaccessible paths: {sample_paths_str}")
+    if vol["dataless_files_count"] > 0:
+        lines.append(
+            f"- Cloud-evicted (dataless) files excluded from local usage and duplicate hashing: "
+            f"{vol['dataless_files_count']:,} files ({vol['dataless_logical_human']} logical)"
+        )
+    if vol["excluded_system_paths"]:
+        for ex in vol["excluded_system_paths"]:
+            lines.append(
+                f"- Excluded system path `{ex['path']}` ({ex['label']}): {ex['allocated_human']}"
+            )
+    for diag in hints["unaccounted_space_diagnosis"]:
+        lines.append(f"- {diag}")
+    if issues["system_notes"]:
+        for note in issues["system_notes"]:
+            lines.append(f"- System note: {note}")
+    lines.append("")
+
+    lines.append("## Agent Analysis Guide")
+    lines.append("")
+    lines.append(
+        "1. **Safety first**: Never delete or modify user files autonomously. Present `SAFE`, `REVIEW`, and `CAUTION` options with exact commands and ask the user for confirmation before executing destructive commands."
+    )
+    lines.append(
+        "2. **Never delete sealed OS snapshots**: Only `com.apple.TimeMachine.*` snapshots may be thinned; ignore `com.apple.os.update-*`."
+    )
+    if hints["recommended_follow_ups"]:
+        lines.append("3. **Recommended read-only follow-up commands**:")
+        for cmd in hints["recommended_follow_ups"]:
+            lines.append(f"   - `{cmd}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+
+def infer_format(explicit_format: Optional[str], output_path: Optional[str]) -> str:
+    if explicit_format is not None:
+        return explicit_format
+    if output_path:
+        lower = output_path.lower()
+        if lower.endswith(".json"):
+            return "json"
+        if lower.endswith((".md", ".markdown")):
+            return "ai"
+    return "text"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="disk-space",
+        description=(
+            "Analyze disk space usage and cleanup optimizations for Macintosh HD, "
+            "/Volumes/* disks, or any directory, with AI-ready JSON and Markdown outputs."
+        ),
+    )
+    ap.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Target disk or directory (default: Macintosh HD / root; accepts /Volumes/<Disk>, volume name, or path)",
+    )
+    ap.add_argument(
+        "-l",
+        "--list",
+        action="store_true",
+        help="List mounted volumes and exit",
+    )
+    ap.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json", "ai"),
+        default=None,
+        help="Output format (default: text, or inferred from -o extension)",
+    )
+    ap.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Write report to file instead of stdout",
+    )
+    ap.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Number of largest files to report (default: 20)",
+    )
+    ap.add_argument(
+        "--depth",
+        type=int,
+        default=4,
+        help="Max directory tree depth to display (default: 4)",
+    )
+    ap.add_argument(
+        "--min-dir-mb",
+        type=float,
+        default=50.0,
+        help="Minimum directory size in MB for tree branches (default: 50)",
+    )
+    ap.add_argument(
+        "--min-file-mb",
+        type=float,
+        default=50.0,
+        help="Minimum file/optimization size in MB (default: 50)",
+    )
+    ap.add_argument(
+        "--stale-days",
+        type=int,
+        default=30,
+        help="Days since modification to classify build artifacts/files as stale (default: 30)",
+    )
+    ap.add_argument(
+        "--dupe-min-mb",
+        type=float,
+        default=25.0,
+        help="Minimum file size in MB for SHA-256 duplicate detection (default: 25)",
+    )
+    ap.add_argument(
+        "--no-dupes",
+        action="store_true",
+        help="Skip SHA-256 duplicate large-file detection",
+    )
+    ap.add_argument(
+        "--no-system-checks",
+        action="store_true",
+        help="Skip diskutil, tmutil, and docker system queries",
+    )
+    ap.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors in text output",
+    )
+    ap.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress stderr progress updates and file-output notices",
+    )
+    return ap
+
+
+def _validate_non_negative(name: str, value: float) -> None:
+    if value < 0:
+        die(f"{name} must be non-negative")
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    parser = build_arg_parser()
+    args = parser.parse_args(raw_argv)
+
+    _validate_non_negative("--top", args.top)
+    _validate_non_negative("--depth", args.depth)
+    _validate_non_negative("--min-dir-mb", args.min_dir_mb)
+    _validate_non_negative("--min-file-mb", args.min_file_mb)
+    _validate_non_negative("--stale-days", args.stale_days)
+    _validate_non_negative("--dupe-min-mb", args.dupe_min_mb)
+
+    fmt = infer_format(args.format, args.output)
+    use_color = (
+        fmt == "text"
+        and args.output is None
+        and not args.no_color
+        and not os.environ.get("NO_COLOR")
+        and sys.stdout.isatty()
+    )
+
+    if args.list:
+        volumes = list_volumes(run_system_checks=not args.no_system_checks)
+        rendered = format_volumes_list(volumes, fmt, use_color)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+            if not args.quiet:
+                print(f"Wrote volume list ({fmt}) to {args.output}", file=sys.stderr)
+        else:
+            sys.stdout.write(rendered)
+        return 0
+
+    stale_explicit = any(
+        tok == "--stale-days" or tok.startswith("--stale-days=") for tok in raw_argv
+    )
+    config = ScanConfig(
+        top_n=args.top,
+        max_depth=args.depth,
+        min_dir_bytes=int(args.min_dir_mb * 1_000_000),
+        min_file_bytes=int(args.min_file_mb * 1_000_000),
+        stale_days=args.stale_days,
+        stale_days_explicit=stale_explicit,
+        dupe_min_bytes=int(args.dupe_min_mb * 1_000_000),
+        no_dupes=args.no_dupes,
+        no_system_checks=args.no_system_checks,
+        quiet=args.quiet,
+    )
+
+    target = resolve_target(
+        args.target, run_system_checks=not config.no_system_checks
+    )
+    watched_specs = build_watched_specs(target)
+
+    t0 = time.monotonic()
+    scan = scan_filesystem(target, config, watched_specs)
+    duration = time.monotonic() - t0
+
+    report = build_report(target, config, scan, duration)
+
+    formatters: dict[str, Callable[[ReportDict], str]] = {
+        "text": lambda r: format_text(r, use_color),
+        "json": format_json,
+        "ai": format_ai,
+    }
+    output_text = formatters[fmt](report)
+
+    if args.output:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        if out_dir and not os.path.isdir(out_dir):
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(output_text)
+        if not config.quiet:
+            print(
+                f"Wrote {fmt} disk-space report to {args.output}\n"
+                f'Next with AI: claude -p "Analyze {args.output} and propose safe disk cleanup steps"',
+                file=sys.stderr,
+            )
+    else:
+        sys.stdout.write(output_text)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)

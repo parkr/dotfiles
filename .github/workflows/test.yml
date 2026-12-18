@@ -1,0 +1,64 @@
+name: "Test"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python3 -B -W error -m unittest discover -s test -v
+
+      - name: Smoke test CLI
+        run: |
+          bin/disk-space --help >/dev/null
+          bin/disk-space --list --format json >/dev/null
+
+  typecheck:
+    name: Typecheck (mypy --strict)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install mypy
+        run: python3 -m pip install --disable-pip-version-check mypy
+
+      - name: Run mypy on bin/disk-space
+        run: mypy --strict --scripts-are-modules bin/disk-space
+
+      - name: Run mypy on test/test_disk_space.py
+        run: mypy --strict test/test_disk_space.py
