@@ -20,15 +20,8 @@ hash_stream() {
   fi
 }
 
-root="$(cd -P "$(dirname "$self")/.." && pwd -P)"
-src="$root/cmd/disk-space"
-cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles"
-root_hash="$(printf '%s' "$root" | hash_stream)"
-bin="$cache_dir/disk-space-${root_hash}"
-stamp="${bin}.hash"
-
-src_hash="$(
-  for f in "$src"/go.mod "$src"/*.go; do
+hash_sources() {
+  for f in "$1"/go.mod "$1"/*.go; do
     [ -e "$f" ] || continue
     case "$f" in
       *_test.go) continue ;;
@@ -37,7 +30,16 @@ src_hash="$(
     cat "$f"
     printf '\n'
   done | hash_stream
-)"
+}
+
+root="$(cd -P "$(dirname "$self")/.." && pwd -P)"
+src="$root/cmd/disk-space"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles"
+root_hash="$(printf '%s' "$root" | hash_stream)"
+bin="$cache_dir/disk-space-${root_hash}"
+stamp="${bin}.hash"
+
+src_hash="$(hash_sources "$src")"
 
 needs_build=0
 if [ ! -x "$bin" ] || [ ! -f "$stamp" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$src_hash" ]; then
