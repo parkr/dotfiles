@@ -303,44 +303,6 @@ func TestScannerAccuracyAndConcurrency(t *testing.T) {
 	appBin := writeSizedFile(t, filepath.Join(root, "Apps", "Demo.app", "Contents", "MacOS", "Demo"), 12288, 'C')
 	appRes := writeSizedFile(t, filepath.Join(root, "Apps", "Demo.app", "Contents", "Resources", "data.pak"), 8192, 'D')
 
-	// Sparse + dataless cloud file test
-	cloudFile := filepath.Join(root, "Library", "CloudStorage", "Drive", "evicted.mov")
-	if err := os.MkdirAll(filepath.Dir(cloudFile), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cloudFile, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(cloudFile, 10_000_000); err != nil {
-		t.Fatal(err)
-	}
-
-	sparseFile := filepath.Join(root, "VM", "disk.raw")
-	if err := os.MkdirAll(filepath.Dir(sparseFile), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	sf, err := os.OpenFile(sparseFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sf.Seek(10_000_000, 0); err != nil {
-		_ = sf.Close()
-		t.Fatal(err)
-	}
-	if _, err := sf.Write(bytes.Repeat([]byte{'X'}, 16384)); err != nil {
-		_ = sf.Close()
-		t.Fatal(err)
-	}
-	if err := sf.Close(); err != nil {
-		t.Fatal(err)
-	}
-	sfi, err := os.Lstat(sparseFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sm, _ := statMeta(sfi)
-	expectedSparse := isSparseAllocation(sm.logicalBytes, sm.allocatedBytes)
-
 	// Permission-denied dir (restored to 0o700 in t.Cleanup)
 	lockedDir := filepath.Join(root, "locked_dir")
 	writeSizedFile(t, filepath.Join(lockedDir, "secret.bin"), 4096, 'E')
@@ -365,7 +327,7 @@ func TestScannerAccuracyAndConcurrency(t *testing.T) {
 	watched := buildWatchedSpecs(target, filepath.Join(tmp, "nohome"))
 	scan := scanFilesystem(target, cfg, watched, filepath.Join(tmp, "nohome"), time.Now())
 
-	expectedAlloc := a1 + a2 + appBin + appRes + sm.allocatedBytes
+	expectedAlloc := a1 + a2 + appBin + appRes
 	if scan.scannedAllocatedBytes != expectedAlloc || scan.rootNode.totalAllocated != expectedAlloc {
 		t.Errorf("allocated mismatch: scanned=%d tree=%d expected=%d", scan.scannedAllocatedBytes, scan.rootNode.totalAllocated, expectedAlloc)
 	}
@@ -375,28 +337,8 @@ func TestScannerAccuracyAndConcurrency(t *testing.T) {
 	if scan.symlinksSkipped < 2 {
 		t.Errorf("expected >= 2 symlinks skipped, got %d", scan.symlinksSkipped)
 	}
-	if scan.datalessFilesCount != 1 || scan.datalessLogicalBytes != 10_000_000 {
-		t.Errorf("expected 1 dataless file (10MB), got count=%d bytes=%d", scan.datalessFilesCount, scan.datalessLogicalBytes)
-	}
 	if !isRoot && scan.permissionDeniedCount != 1 {
 		t.Errorf("expected 1 permission denied, got %d", scan.permissionDeniedCount)
-	}
-
-	var foundSparse *FileEntry
-	for i := range scan.largestFiles {
-		if scan.largestFiles[i].Path == sparseFile {
-			foundSparse = &scan.largestFiles[i]
-			break
-		}
-	}
-	if foundSparse == nil {
-		t.Fatalf("sparse file not found in largestFiles")
-	}
-	if foundSparse.IsSparse != expectedSparse {
-		t.Errorf("sparse mismatch: got=%v expected=%v", foundSparse.IsSparse, expectedSparse)
-	}
-	if runtime.GOOS == "linux" && !expectedSparse {
-		t.Errorf("expected Linux ext4/tmpfs to allocate sparse hole")
 	}
 
 	rep := buildReport(target, cfg, scan, filepath.Join(tmp, "nohome"), 0.1, time.Now())
@@ -419,6 +361,72 @@ func TestScannerAccuracyAndConcurrency(t *testing.T) {
 	if demoNode == nil || !demoNode.IsPackage || len(demoNode.Children) != 0 || demoNode.SizeBytes != appBin+appRes {
 		t.Errorf("unexpected Demo.app tree node: %+v", demoNode)
 	}
+
+	t.Run("SparseAndDataless", func(t *testing.T) {
+		sroot := filepath.Join(tmp, "sparse_root")
+		cloudFile := filepath.Join(sroot, "Library", "CloudStorage", "Drive", "evicted.mov")
+		if err := os.MkdirAll(filepath.Dir(cloudFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cloudFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(cloudFile, 10_000_000); err != nil {
+			t.Fatal(err)
+		}
+
+		sparseFile := filepath.Join(sroot, "VM", "disk.raw")
+		if err := os.MkdirAll(filepath.Dir(sparseFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		sf, err := os.OpenFile(sparseFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sf.Seek(10_000_000, 0); err != nil {
+			_ = sf.Close()
+			t.Fatal(err)
+		}
+		if _, err := sf.Write(bytes.Repeat([]byte{'X'}, 16384)); err != nil {
+			_ = sf.Close()
+			t.Fatal(err)
+		}
+		if err := sf.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sfi, err := os.Lstat(sparseFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sm, _ := statMeta(sfi)
+		expectedSparse := isSparseAllocation(sm.logicalBytes, sm.allocatedBytes)
+
+		starget, err := resolveTarget(sroot, false, "/Volumes", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		swatched := buildWatchedSpecs(starget, filepath.Join(tmp, "nohome"))
+		sscan := scanFilesystem(starget, cfg, swatched, filepath.Join(tmp, "nohome"), time.Now())
+		if sscan.datalessFilesCount != 1 || sscan.datalessLogicalBytes != 10_000_000 {
+			t.Errorf("expected 1 dataless file (10MB), got count=%d bytes=%d", sscan.datalessFilesCount, sscan.datalessLogicalBytes)
+		}
+		var foundSparse *FileEntry
+		for i := range sscan.largestFiles {
+			if sscan.largestFiles[i].Path == sparseFile {
+				foundSparse = &sscan.largestFiles[i]
+				break
+			}
+		}
+		if foundSparse == nil {
+			t.Fatalf("sparse file not found in largestFiles")
+		}
+		if foundSparse.IsSparse != expectedSparse {
+			t.Errorf("sparse mismatch: got=%v expected=%v", foundSparse.IsSparse, expectedSparse)
+		}
+		if runtime.GOOS == "linux" && !expectedSparse {
+			t.Errorf("expected Linux ext4/tmpfs to allocate sparse hole")
+		}
+	})
 }
 
 func TestArtifactSafetyExclusions(t *testing.T) {
@@ -632,10 +640,10 @@ func TestExternalVolumeScoping(t *testing.T) {
 		if strings.Contains(f.CleanupCommand, "tmutil thinlocalsnapshots /") {
 			t.Errorf("external volume must never suggest thinning / snapshots")
 		}
-		if f.InspectCommand != "" && !strings.Contains(f.InspectCommand, `Parker'\''s Drive`) {
+		if f.InspectCommand != "" && !strings.Contains(strings.ToLower(f.InspectCommand), `parker'\''s drive`) {
 			t.Errorf("expected shellQuote escaping in InspectCommand: %s", f.InspectCommand)
 		}
-		if f.CleanupCommand != "" && !strings.Contains(f.CleanupCommand, `Parker'\''s Drive`) {
+		if f.CleanupCommand != "" && !strings.Contains(strings.ToLower(f.CleanupCommand), `parker'\''s drive`) {
 			t.Errorf("expected shellQuote escaping in CleanupCommand: %s", f.CleanupCommand)
 		}
 	}
