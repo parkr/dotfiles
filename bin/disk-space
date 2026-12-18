@@ -660,6 +660,11 @@ def is_cloud_root_dir(dir_path: str) -> bool:
     return False
 
 
+def is_sparse_allocation(logical_bytes: int, allocated_bytes: int) -> bool:
+    """Return True when physical disk blocks are noticeably smaller than logical size."""
+    return logical_bytes > 0 and allocated_bytes < int(logical_bytes * 0.85)
+
+
 def format_age(mtime: float, now: float) -> tuple[str, int]:
     if mtime <= 0:
         return ("unknown", 0)
@@ -2566,7 +2571,7 @@ def scan_filesystem(
                 dataless_logical_bytes += logical
                 continue
 
-            is_sparse = logical > 0 and allocated < int(logical * 0.85)
+            is_sparse = is_sparse_allocation(logical, allocated)
             files_scanned += 1
             scanned_allocated += allocated
             scanned_logical += logical

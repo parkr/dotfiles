@@ -671,7 +671,13 @@ class DiskSpaceTests(unittest.TestCase):
             if isinstance(sparse_blocks, int)
             else int(sparse_st.st_size)
         )
-        expected_sparse = sparse_alloc < int(sparse_st.st_size * 0.85)
+        expected_sparse = ds.is_sparse_allocation(int(sparse_st.st_size), sparse_alloc)
+
+        self.assertTrue(ds.is_sparse_allocation(5_000_000, 16384))
+        self.assertFalse(ds.is_sparse_allocation(5_000_000, 5_000_000))
+        self.assertFalse(ds.is_sparse_allocation(0, 0))
+        self.assertTrue(ds.is_sparse_allocation(100_000, 84_999))
+        self.assertFalse(ds.is_sparse_allocation(100_000, 85_000))
 
         write_sized_file(home / "Movies" / "RawFootage" / "take1.mp4", 65536)
 
@@ -684,8 +690,9 @@ class DiskSpaceTests(unittest.TestCase):
         self.assertEqual(scan.dataless_logical_bytes, 10_000_000)
         sparse_entries = [f for f in scan.largest_files if f["path"] == str(sparse_file)]
         self.assertEqual(len(sparse_entries), 1)
-        self.assertTrue(expected_sparse)
-        self.assertTrue(sparse_entries[0]["is_sparse"])
+        self.assertEqual(sparse_entries[0]["is_sparse"], expected_sparse)
+        if sys.platform.startswith("linux"):
+            self.assertTrue(expected_sparse)
 
         report = ds.build_report(target, cfg, scan, 0.1)
         hotspots = report["ai_analysis_hints"]["unclassified_hotspots"]
