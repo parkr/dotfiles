@@ -77,13 +77,9 @@ func statFS(path string) (int64, int64, int64, error) {
 	return total, used, freeUser, nil
 }
 
-func statFSType(path string) string {
-	var sfs syscall.Statfs_t
-	if err := syscall.Statfs(path, &sfs); err != nil {
-		return ""
-	}
-	var buf []byte
-	for _, c := range sfs.Fstypename {
+func cInt8String(raw []int8) string {
+	buf := make([]byte, 0, len(raw))
+	for _, c := range raw {
 		if c == 0 {
 			break
 		}
@@ -92,25 +88,41 @@ func statFSType(path string) string {
 	return strings.TrimSpace(string(buf))
 }
 
+func statFSType(path string) string {
+	var sfs syscall.Statfs_t
+	if err := syscall.Statfs(path, &sfs); err != nil {
+		return ""
+	}
+	return cInt8String(sfs.Fstypename[:])
+}
+
+func mountPointFor(path string) string {
+	var sfs syscall.Statfs_t
+	if err := syscall.Statfs(path, &sfs); err != nil {
+		return "/"
+	}
+	mp := filepath.Clean(cInt8String(sfs.Mntonname[:]))
+	if mp == "" || mp == "." {
+		return "/"
+	}
+	return mp
+}
+
 func isMountPoint(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "/" {
 		return true
 	}
-	fi, err := os.Lstat(clean)
-	if err != nil {
+	resolved := clean
+	if rp, err := filepath.EvalSymlinks(clean); err == nil {
+		resolved = filepath.Clean(rp)
+	}
+	var sfs syscall.Statfs_t
+	if err := syscall.Statfs(resolved, &sfs); err != nil {
 		return false
 	}
-	pfi, err := os.Lstat(filepath.Dir(clean))
-	if err != nil {
-		return false
-	}
-	m, ok1 := statMeta(fi)
-	pm, ok2 := statMeta(pfi)
-	if !ok1 || !ok2 {
-		return false
-	}
-	return m.dev != pm.dev
+	mnt := filepath.Clean(cInt8String(sfs.Mntonname[:]))
+	return mnt == resolved || mnt == clean
 }
 
 func listVolumes(runSystemChecks bool, volumesDir string) []VolumeListing {
@@ -216,6 +228,14 @@ func listVolumes(runSystemChecks bool, volumesDir string) []VolumeListing {
 			}
 		}
 
+		var devID uint64
+		hasDev := false
+		if fi, err := os.Stat(t.statPath); err == nil {
+			if meta, ok := statMeta(fi); ok {
+				devID = meta.dev
+				hasDev = true
+			}
+		}
 		usedPct := 0.0
 		if total > 0 {
 			usedPct = math.Round((float64(used)/float64(total))*1000) / 10
@@ -236,6 +256,8 @@ func listVolumes(runSystemChecks bool, volumesDir string) []VolumeListing {
 			FreeBytes:   free,
 			FreeHuman:   formatBytes(free),
 			UsedPercent: usedPct,
+			dev:         devID,
+			hasDev:      hasDev,
 		})
 	}
 	return listings

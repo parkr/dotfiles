@@ -79,6 +79,20 @@ func reorderFlags(args []string) []string {
 	return append(flags, positional...)
 }
 
+func writeOutputFile(outputPath, content string) (string, error) {
+	cleanOut := filepath.Clean(outputPath)
+	dir := filepath.Dir(cleanOut)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return cleanOut, fmt.Errorf("creating directory %s: %w", dir, err)
+		}
+	}
+	if err := os.WriteFile(cleanOut, []byte(content), 0o644); err != nil {
+		return cleanOut, fmt.Errorf("writing %s: %w", cleanOut, err)
+	}
+	return cleanOut, nil
+}
+
 func run(args []string) int {
 	fs := flag.NewFlagSet("disk-space", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -155,9 +169,9 @@ func run(args []string) int {
 			return 1
 		}
 		if outputPath != "" {
-			cleanOut := filepath.Clean(outputPath)
-			if err := os.WriteFile(cleanOut, []byte(rendered), 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "error: writing %s: %v\n", cleanOut, err)
+			cleanOut, err := writeOutputFile(outputPath, rendered)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				return 1
 			}
 			if !quiet {
@@ -233,16 +247,9 @@ func run(args []string) int {
 	}
 
 	if outputPath != "" {
-		cleanOut := filepath.Clean(outputPath)
-		dir := filepath.Dir(cleanOut)
-		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(os.Stderr, "error: creating directory %s: %v\n", dir, err)
-				return 1
-			}
-		}
-		if err := os.WriteFile(cleanOut, []byte(outputText), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "error: writing %s: %v\n", cleanOut, err)
+		cleanOut, err := writeOutputFile(outputPath, outputText)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
 		if !cfg.Quiet {

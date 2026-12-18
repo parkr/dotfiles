@@ -119,6 +119,20 @@ func statFSType(path string) string {
 	return linuxFSTypeFromMagic(int64(sfs.Type))
 }
 
+func mountPointFor(path string) string {
+	cur, err := filepath.Abs(path)
+	if err != nil {
+		cur = filepath.Clean(path)
+	}
+	for {
+		parent := filepath.Dir(cur)
+		if cur == parent || isMountPoint(cur) {
+			return cur
+		}
+		cur = parent
+	}
+}
+
 func isMountPoint(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "/" {
@@ -212,6 +226,8 @@ func listVolumes(_ bool, _ string) []VolumeListing {
 			FreeBytes:   free,
 			FreeHuman:   formatBytes(free),
 			UsedPercent: usedPct,
+			dev:         meta.dev,
+			hasDev:      true,
 		})
 	}
 	return listings

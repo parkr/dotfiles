@@ -446,7 +446,7 @@ type linuxMount struct {
 }
 
 var linuxDiskFSTypes = map[string]bool{
-	"ext2": true, "ext3": true, "ext4": true, "btrfs": true, "xfs": true,
+	"ext2": true, "ext3": true, "ext4": true, "btrfs": true, "bcachefs": true, "xfs": true,
 	"zfs": true, "vfat": true, "exfat": true, "ntfs": true, "ntfs3": true,
 	"fuseblk": true, "apfs": true, "hfsplus": true, "nfs": true, "nfs4": true,
 	"cifs": true, "smb3": true,
@@ -488,8 +488,11 @@ func parseLinuxMounts(content string) []linuxMount {
 			continue
 		}
 		skip := false
-		for _, pfx := range []string{"/snap/", "/sys", "/proc", "/dev", "/run"} {
-			if strings.HasPrefix(mp, pfx) {
+		for _, pfx := range []string{"/snap", "/sys", "/proc", "/dev", "/run"} {
+			if pfx == "/run" && isWithin(mp, "/run/media") && mp != "/run/media" {
+				continue
+			}
+			if isWithin(mp, pfx) {
 				skip = true
 				break
 			}

@@ -15,6 +15,7 @@ type TargetSpec struct {
 	MountPoint  string
 	Kind        string // "boot" | "external" | "directory"
 	DisplayName string
+	RootDev     uint64
 	AllowedDevs map[uint64]struct{}
 	SkipPaths   map[string]struct{}
 	IsDarwin    bool
@@ -156,20 +157,6 @@ func isWithin(path, root string) bool {
 		return strings.HasPrefix(np, string(filepath.Separator))
 	}
 	return strings.HasPrefix(np, nr+string(filepath.Separator))
-}
-
-func mountPointFor(path string) string {
-	cur, err := filepath.Abs(path)
-	if err != nil {
-		cur = filepath.Clean(path)
-	}
-	for {
-		parent := filepath.Dir(cur)
-		if cur == parent || isMountPoint(cur) {
-			return cur
-		}
-		cur = parent
-	}
 }
 
 func isNonCopyOnWriteFS(fsType string) bool {
@@ -425,6 +412,7 @@ func resolveTarget(rawTarget string, runSystemChecks bool, volumesDir string, is
 		MountPoint:  mountPt,
 		Kind:        kind,
 		DisplayName: displayName,
+		RootDev:     meta.dev,
 		AllowedDevs: allowedDevs,
 		SkipPaths:   skipPaths,
 		IsDarwin:    isDarwin,

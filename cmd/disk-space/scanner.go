@@ -49,12 +49,12 @@ type watchedSpec struct {
 	id             string
 	category       string
 	title          string
-	reclaimScope   string
 	detail         string
 	inspectCmd     string
 	cleanupCmd     string
 	parentKey      string
 	isCacheOrTrash bool
+	excludeDupes   bool
 	trackChildren  bool
 }
 
@@ -68,7 +68,6 @@ func (s *watchedSpec) reportPath() string {
 type watchedAcc struct {
 	spec                *watchedSpec
 	allocatedBytes      int64
-	reclaimableBytes    int64
 	sharedHardlinkBytes int64
 	directBytes         int64
 	logicalBytes        int64
@@ -82,7 +81,6 @@ type artifactAcc struct {
 	path                string
 	kind                string
 	allocatedBytes      int64
-	reclaimableBytes    int64
 	sharedHardlinkBytes int64
 	logicalBytes        int64
 	fileCount           int64
@@ -110,10 +108,14 @@ type scanResult struct {
 	ageStats              map[string][2]int64
 	largestFiles          []FileEntry
 	installers            []FileEntry
+	installerTotalCount   int64
+	installerTotalBytes   int64
 	staleLargeFiles       []FileEntry
+	staleTotalCount       int64
+	staleTotalBytes       int64
 	watchedAccs           map[string]*watchedAcc
 	artifactAccs          []*artifactAcc
-	dupeCandidates        map[int64][]dupeCandidate
+	duplicateGroups       []DuplicateGroup
 	permissionDeniedCount int64
 	otherErrorCount       int64
 	sampleErrorPaths      []string
@@ -197,28 +199,26 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		appSupport := filepath.Join(homeDir, "Library", "Application Support")
 		containers := filepath.Join(homeDir, "Library", "Containers")
 
-		// Trash (review only)
+		// Trash
 		trashDir := filepath.Join(homeDir, ".Trash")
 		add(&watchedSpec{
 			key:            trashDir,
 			id:             "user_trash",
 			category:       "trash",
 			title:          "User Trash (~/.Trash)",
-			reclaimScope:   ScopeReview,
 			detail:         "Deleted files remaining in Trash until emptied via Finder.",
 			inspectCmd:     "ls -lh " + shellQuote(trashDir),
 			isCacheOrTrash: true,
 			trackChildren:  true,
 		})
 
-		// Safe, fully rebuildable caches (ScopeFull)
+		// Developer and package caches
 		derivedData := filepath.Join(homeDir, "Library", "Developer", "Xcode", "DerivedData")
 		add(&watchedSpec{
 			key:            derivedData,
 			id:             "xcode_derived_data",
 			category:       "developer_cache",
 			title:          "Xcode DerivedData",
-			reclaimScope:   ScopeFull,
 			detail:         "Intermediate build artifacts and indexes; Xcode regenerates them automatically.",
 			inspectCmd:     "ls -lht " + shellQuote(derivedData),
 			isCacheOrTrash: true,
@@ -231,7 +231,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "coresimulator_caches",
 			category:       "developer_cache",
 			title:          "CoreSimulator Caches",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached simulator dyld/runtime caches; regenerated automatically.",
 			inspectCmd:     "ls -lh " + shellQuote(simCaches),
 			isCacheOrTrash: true,
@@ -242,7 +241,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "homebrew_cache",
 			category:       "package_cache",
 			title:          "Homebrew Download Cache",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached Homebrew bottles and archives.",
 			cleanupCmd:     "brew cleanup --prune=all -s",
 			parentKey:      userCaches,
@@ -250,12 +248,11 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		})
 
 		add(&watchedSpec{
-			key:            filepath.Join(homeDir, ".npm"),
+			key:            filepath.Join(homeDir, ".npm", "_cacache"),
 			id:             "npm_cache",
 			category:       "package_cache",
-			title:          "npm Cache (~/.npm)",
-			reclaimScope:   ScopeFull,
-			detail:         "Cached npm tarballs and npx packages.",
+			title:          "npm Cache (~/.npm/_cacache)",
+			detail:         "Cached npm package tarballs cleared by npm cache clean --force (excludes _npx and _logs).",
 			cleanupCmd:     "npm cache clean --force",
 			isCacheOrTrash: true,
 		})
@@ -265,7 +262,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "yarn_library_cache",
 			category:       "package_cache",
 			title:          "Yarn Cache (Library/Caches)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached Yarn packages.",
 			cleanupCmd:     "yarn cache clean",
 			parentKey:      userCaches,
@@ -276,7 +272,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "yarn_dot_cache",
 			category:       "package_cache",
 			title:          "Yarn Cache (~/.cache/yarn)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached Yarn packages.",
 			cleanupCmd:     "yarn cache clean",
 			parentKey:      dotCache,
@@ -288,7 +283,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "pip_library_cache",
 			category:       "package_cache",
 			title:          "pip Cache (Library/Caches)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached Python wheels and source distributions.",
 			cleanupCmd:     "pip cache purge",
 			parentKey:      userCaches,
@@ -299,7 +293,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "pip_dot_cache",
 			category:       "package_cache",
 			title:          "pip Cache (~/.cache/pip)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached Python wheels and source distributions.",
 			cleanupCmd:     "pip cache purge",
 			parentKey:      dotCache,
@@ -311,7 +304,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "uv_library_cache",
 			category:       "package_cache",
 			title:          "uv Cache (Library/Caches)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached uv Python wheels and archives.",
 			cleanupCmd:     "uv cache clean",
 			parentKey:      userCaches,
@@ -322,7 +314,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "uv_dot_cache",
 			category:       "package_cache",
 			title:          "uv Cache (~/.cache/uv)",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached uv Python wheels and archives.",
 			cleanupCmd:     "uv cache clean",
 			parentKey:      dotCache,
@@ -334,7 +325,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "go_build_library_cache",
 			category:       "package_cache",
 			title:          "Go Build Cache (Library/Caches)",
-			reclaimScope:   ScopeFull,
 			detail:         "Compiled Go build cache.",
 			cleanupCmd:     "go clean -cache",
 			parentKey:      userCaches,
@@ -345,7 +335,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "go_build_dot_cache",
 			category:       "package_cache",
 			title:          "Go Build Cache (~/.cache/go-build)",
-			reclaimScope:   ScopeFull,
 			detail:         "Compiled Go build cache.",
 			cleanupCmd:     "go clean -cache",
 			parentKey:      dotCache,
@@ -357,7 +346,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "cocoapods_cache",
 			category:       "package_cache",
 			title:          "CocoaPods Cache",
-			reclaimScope:   ScopeFull,
 			detail:         "Cached CocoaPods specs and pods.",
 			cleanupCmd:     "pod cache clean --all",
 			parentKey:      userCaches,
@@ -369,21 +357,19 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			key:            mailDl,
 			id:             "mail_downloads",
 			category:       "attachments",
-			title:          "Apple Mail Cached Attachments",
-			reclaimScope:   ScopeFull,
-			detail:         "Locally cached copies of opened Mail attachments (originals stay on mail server).",
+			title:          "Apple Mail Downloads",
+			detail:         "Locally stored Mail attachments; verify messages remain backed up on your mail server (especially for POP accounts or edited attachments) before deleting.",
 			inspectCmd:     "ls -lh " + shellQuote(mailDl),
 			parentKey:      containers,
 			isCacheOrTrash: true,
 		})
 
-		// Partial-prune tool stores (ScopePartial -> ReclaimableBytes = nil)
+		// Shared / partial-prune tool stores
 		add(&watchedSpec{
 			key:            filepath.Join(homeDir, "Library", "Developer", "CoreSimulator", "Devices"),
 			id:             "coresimulator_devices",
 			category:       "developer_cache",
 			title:          "CoreSimulator Devices",
-			reclaimScope:   ScopePartial,
 			detail:         "Simulator device disks; only unavailable/unused devices should be pruned.",
 			inspectCmd:     "xcrun simctl list devices",
 			cleanupCmd:     "xcrun simctl delete unavailable",
@@ -400,7 +386,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 				id:             fmt.Sprintf("pnpm_store_%d", idx),
 				category:       "package_cache",
 				title:          "pnpm Store",
-				reclaimScope:   ScopePartial,
 				detail:         "Shared pnpm package store; only unreferenced packages can be pruned.",
 				cleanupCmd:     "pnpm store prune",
 				isCacheOrTrash: true,
@@ -412,7 +397,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "go_mod_cache",
 			category:       "package_cache",
 			title:          "Go Module Cache",
-			reclaimScope:   ScopePartial,
 			detail:         "Downloaded Go module cache.",
 			cleanupCmd:     "go clean -modcache",
 			isCacheOrTrash: true,
@@ -424,7 +408,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "cargo_registry",
 			category:       "package_cache",
 			title:          "Cargo Registry Cache",
-			reclaimScope:   ScopePartial,
 			detail:         "Cached Rust crate archives and unpacked sources.",
 			inspectCmd:     "ls -lh " + shellQuote(cargoReg),
 			isCacheOrTrash: true,
@@ -436,70 +419,63 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "gradle_cache",
 			category:       "package_cache",
 			title:          "Gradle Caches",
-			reclaimScope:   ScopePartial,
 			detail:         "Cached Gradle dependencies and wrapper artifacts.",
 			inspectCmd:     "ls -lh " + shellQuote(gradleCache),
 			isCacheOrTrash: true,
 		})
 
-		// Containers / VMs (ScopePartial)
+		// Containers / VMs
 		add(&watchedSpec{
-			key:          filepath.Join(containers, "com.docker.docker", "Data", "vms"),
-			id:           "docker_vm_data",
-			category:     "containers_vms",
-			title:        "Docker Desktop VM Disk",
-			reclaimScope: ScopePartial,
-			detail:       "Docker VM disk holding images, containers, volumes, and build cache.",
-			inspectCmd:   "docker system df -v",
-			cleanupCmd:   "docker image prune -a && docker builder prune",
-			parentKey:    containers,
+			key:        filepath.Join(containers, "com.docker.docker", "Data", "vms"),
+			id:         "docker_vm_data",
+			category:   "containers_vms",
+			title:      "Docker Desktop VM Disk",
+			detail:     "Docker VM disk holding images, containers, volumes, and build cache.",
+			inspectCmd: "docker system df -v",
+			cleanupCmd: "docker image prune -a && docker builder prune",
+			parentKey:  containers,
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".orbstack"),
-			id:           "orbstack_data",
-			category:     "containers_vms",
-			title:        "OrbStack Containers & VMs",
-			reclaimScope: ScopePartial,
-			detail:       "OrbStack Linux machines and Docker image/container storage.",
-			inspectCmd:   "orb list && docker system df -v",
-			cleanupCmd:   "docker image prune -a && docker builder prune",
+			key:        filepath.Join(homeDir, ".orbstack"),
+			id:         "orbstack_data",
+			category:   "containers_vms",
+			title:      "OrbStack Containers & VMs",
+			detail:     "OrbStack Linux machines and Docker image/container storage.",
+			inspectCmd: "orb list && docker system df -v",
+			cleanupCmd: "docker image prune -a && docker builder prune",
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".colima"),
-			id:           "colima_data",
-			category:     "containers_vms",
-			title:        "Colima VM Images",
-			reclaimScope: ScopePartial,
-			detail:       "Colima container runtime virtual machine disks.",
-			inspectCmd:   "colima list",
+			key:        filepath.Join(homeDir, ".colima"),
+			id:         "colima_data",
+			category:   "containers_vms",
+			title:      "Colima VM Images",
+			detail:     "Colima container runtime virtual machine disks.",
+			inspectCmd: "colima list",
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".lima"),
-			id:           "lima_data",
-			category:     "containers_vms",
-			title:        "Lima Virtual Machines",
-			reclaimScope: ScopePartial,
-			detail:       "Lima Linux VM disk images.",
-			inspectCmd:   "limactl list",
+			key:        filepath.Join(homeDir, ".lima"),
+			id:         "lima_data",
+			category:   "containers_vms",
+			title:      "Lima Virtual Machines",
+			detail:     "Lima Linux VM disk images.",
+			inspectCmd: "limactl list",
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".local", "share", "containers"),
-			id:           "podman_containers",
-			category:     "containers_vms",
-			title:        "Podman / Local Containers",
-			reclaimScope: ScopePartial,
-			detail:       "Rootless container image and volume storage.",
-			inspectCmd:   "podman system df",
+			key:        filepath.Join(homeDir, ".local", "share", "containers"),
+			id:         "podman_containers",
+			category:   "containers_vms",
+			title:      "Podman / Local Containers",
+			detail:     "Rootless container image and volume storage.",
+			inspectCmd: "podman system df",
 		})
 
-		// Review buckets (ScopeReview -> ReclaimableBytes = nil)
+		// Developer data, models, backups, logs, downloads
 		archivesDir := filepath.Join(homeDir, "Library", "Developer", "Xcode", "Archives")
 		add(&watchedSpec{
 			key:           archivesDir,
 			id:            "xcode_archives",
 			category:      "developer_data",
 			title:         "Xcode App Archives",
-			reclaimScope:  ScopeReview,
 			detail:        "Archived app builds and dSYMs; keep versions needed for symbolication.",
 			inspectCmd:    "ls -lht " + shellQuote(archivesDir),
 			trackChildren: true,
@@ -511,7 +487,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 				id:             "xcode_" + strings.ToLower(plat) + "_device_support",
 				category:       "developer_cache",
 				title:          "Xcode " + plat + " DeviceSupport",
-				reclaimScope:   ScopeReview,
 				detail:         "Debug symbols cached per device OS version.",
 				inspectCmd:     "ls -lh " + shellQuote(dsDir),
 				isCacheOrTrash: true,
@@ -519,13 +494,12 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		}
 
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".ollama", "models"),
-			id:           "ollama_models",
-			category:     "ai_models",
-			title:        "Ollama Local LLM Models",
-			reclaimScope: ScopeReview,
-			detail:       "Downloaded local LLM weights; remove unused models via ollama rm.",
-			inspectCmd:   "ollama list",
+			key:        filepath.Join(homeDir, ".ollama", "models"),
+			id:         "ollama_models",
+			category:   "ai_models",
+			title:      "Ollama Local LLM Models",
+			detail:     "Downloaded local LLM weights; remove unused models via ollama rm.",
+			inspectCmd: "ollama list",
 		})
 		hfDir := filepath.Join(dotCache, "huggingface")
 		add(&watchedSpec{
@@ -533,7 +507,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "huggingface_cache",
 			category:       "ai_models",
 			title:          "Hugging Face Model Cache",
-			reclaimScope:   ScopeReview,
 			detail:         "Cached model weights and tokenizers.",
 			inspectCmd:     "ls -lh " + shellQuote(hfDir),
 			parentKey:      dotCache,
@@ -546,7 +519,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "lmstudio_models",
 			category:      "ai_models",
 			title:         "LM Studio Models",
-			reclaimScope:  ScopeReview,
 			detail:        "Downloaded GGUF/MLX local models.",
 			inspectCmd:    "ls -lh " + shellQuote(lmDir),
 			trackChildren: true,
@@ -557,7 +529,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "rustup_toolchains",
 			category:      "developer_data",
 			title:         "Rustup Toolchains",
-			reclaimScope:  ScopeReview,
 			detail:        "Installed Rust toolchains; uninstall old ones via rustup.",
 			inspectCmd:    "rustup toolchain list",
 			trackChildren: true,
@@ -567,19 +538,17 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "rbenv_versions",
 			category:      "developer_data",
 			title:         "rbenv Ruby Versions",
-			reclaimScope:  ScopeReview,
 			detail:        "Installed Ruby interpreters; inspect unused versions via rbenv.",
 			inspectCmd:    "rbenv versions",
 			trackChildren: true,
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, ".vagrant.d", "boxes"),
-			id:           "vagrant_boxes",
-			category:     "containers_vms",
-			title:        "Vagrant VM Boxes",
-			reclaimScope: ScopeReview,
-			detail:       "Downloaded Vagrant base boxes.",
-			inspectCmd:   "vagrant box list",
+			key:        filepath.Join(homeDir, ".vagrant.d", "boxes"),
+			id:         "vagrant_boxes",
+			category:   "containers_vms",
+			title:      "Vagrant VM Boxes",
+			detail:     "Downloaded Vagrant base boxes.",
+			inspectCmd: "vagrant box list",
 		})
 
 		iosBackupDir := filepath.Join(appSupport, "MobileSync", "Backup")
@@ -588,7 +557,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "ios_backups",
 			category:      "backups",
 			title:         "iOS Device Backups",
-			reclaimScope:  ScopeReview,
 			detail:        "Local iPhone/iPad backups; manage via Finder or System Settings.",
 			inspectCmd:    "ls -lht " + shellQuote(iosBackupDir),
 			parentKey:     appSupport,
@@ -601,7 +569,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "user_logs",
 			category:       "logs",
 			title:          "User Application Logs",
-			reclaimScope:   ScopeReview,
 			detail:         "Application logs and diagnostic reports in ~/Library/Logs.",
 			inspectCmd:     "ls -lhS " + shellQuote(userLogs),
 			isCacheOrTrash: true,
@@ -614,27 +581,24 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "downloads_dir",
 			category:      "downloads",
 			title:         "Downloads Folder (~/Downloads)",
-			reclaimScope:  ScopeReview,
 			detail:        "User downloads; review before removing old installers or archives.",
 			inspectCmd:    "ls -lhS " + shellQuote(downloadsDir),
 			trackChildren: true,
 		})
 		add(&watchedSpec{
-			key:          filepath.Join(homeDir, "Library", "Messages", "Attachments"),
-			id:           "messages_attachments",
-			category:     "attachments",
-			title:        "Messages Attachments",
-			reclaimScope: ScopeReview,
-			detail:       "Media attachments stored locally by Apple Messages.",
+			key:      filepath.Join(homeDir, "Library", "Messages", "Attachments"),
+			id:       "messages_attachments",
+			category: "attachments",
+			title:    "Messages Attachments",
+			detail:   "Media attachments stored locally by Apple Messages.",
 		})
 
-		// Umbrella directories (net of separately-reported children; ScopeReview!)
+		// Umbrella directories (net of separately-reported children)
 		add(&watchedSpec{
 			key:            userCaches,
 			id:             "user_library_caches",
 			category:       "caches",
 			title:          "Other User Caches (~/Library/Caches)",
-			reclaimScope:   ScopeReview,
 			detail:         "Application and browser caches excluding separately listed dev/package caches.",
 			inspectCmd:     "ls -lh " + shellQuote(userCaches),
 			isCacheOrTrash: true,
@@ -645,7 +609,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "user_dot_cache",
 			category:       "caches",
 			title:          "Other XDG Caches (~/.cache)",
-			reclaimScope:   ScopeReview,
 			detail:         "CLI and ML tool caches excluding separately listed sub-caches.",
 			inspectCmd:     "ls -lh " + shellQuote(dotCache),
 			isCacheOrTrash: true,
@@ -656,7 +619,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "app_support_hotspots",
 			category:      "app_data",
 			title:         "Application Support (~/Library/Application Support)",
-			reclaimScope:  ScopeReview,
 			detail:        "Installed app data and Electron caches (excluding iOS MobileSync backups).",
 			inspectCmd:    "ls -lh " + shellQuote(appSupport),
 			trackChildren: true,
@@ -666,7 +628,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "containers_hotspots",
 			category:      "app_data",
 			title:         "Sandboxed App Containers (~/Library/Containers)",
-			reclaimScope:  ScopeReview,
 			detail:        "Sandboxed macOS app storage (excluding Docker VM and Mail Downloads).",
 			inspectCmd:    "ls -lh " + shellQuote(containers),
 			trackChildren: true,
@@ -677,7 +638,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "group_containers_hotspots",
 			category:      "app_data",
 			title:         "Shared App Group Containers",
-			reclaimScope:  ScopeReview,
 			detail:        "Shared app suite data (e.g. Microsoft Office, Slack, browsers).",
 			inspectCmd:    "ls -lh " + shellQuote(groupContainers),
 			trackChildren: true,
@@ -688,7 +648,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "cloud_storage_local",
 			category:      "cloud_storage",
 			title:         "Cloud Drive Local Footprint (CloudStorage)",
-			reclaimScope:  ScopeReview,
 			detail:        "Locally pinned cloud files; evict downloads rather than deleting.",
 			inspectCmd:    "ls -lh " + shellQuote(cloudStorage),
 			trackChildren: true,
@@ -699,7 +658,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:            "icloud_drive_local",
 			category:      "cloud_storage",
 			title:         "iCloud Drive Local Footprint",
-			reclaimScope:  ScopeReview,
 			detail:        "Locally downloaded iCloud Drive files; use Remove Download in Finder.",
 			inspectCmd:    "ls -lh " + shellQuote(icloudDir),
 			trackChildren: true,
@@ -712,26 +670,23 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		id:             "system_simulator_runtimes",
 		category:       "developer_cache",
 		title:          "System Simulator Runtimes",
-		reclaimScope:   ScopePartial,
 		detail:         "Installed simulator runtime disk images; manage via xcrun simctl runtime.",
 		inspectCmd:     "xcrun simctl runtime list",
 		isCacheOrTrash: true,
 	})
 	add(&watchedSpec{
-		key:          "/nix/store",
-		id:           "nix_store",
-		category:     "package_cache",
-		title:        "Nix Store (/nix/store)",
-		reclaimScope: ScopePartial,
-		detail:       "Nix store paths; only unreferenced generations can be garbage-collected.",
-		cleanupCmd:   "nix-collect-garbage -d",
+		key:        "/nix/store",
+		id:         "nix_store",
+		category:   "package_cache",
+		title:      "Nix Store (/nix/store)",
+		detail:     "Nix store paths; only unreferenced generations can be garbage-collected.",
+		cleanupCmd: "nix-collect-garbage -d",
 	})
 	add(&watchedSpec{
 		key:            "/Library/Caches",
 		id:             "system_library_caches",
 		category:       "caches",
 		title:          "System-Wide Caches (/Library/Caches)",
-		reclaimScope:   ScopeReview,
 		detail:         "System-level application and daemon caches.",
 		inspectCmd:     "ls -lh " + shellQuote("/Library/Caches"),
 		isCacheOrTrash: true,
@@ -742,7 +697,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		id:            "system_logs",
 		category:      "logs",
 		title:         "System Logs (/Library/Logs)",
-		reclaimScope:  ScopeReview,
 		detail:        "System-wide logs and crash reports.",
 		inspectCmd:    "ls -lh " + shellQuote("/Library/Logs"),
 		trackChildren: true,
@@ -752,7 +706,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		id:            "var_logs",
 		category:      "logs",
 		title:         "macOS System Logs (/private/var/log)",
-		reclaimScope:  ScopeReview,
 		detail:        "Daemon and unified log archives.",
 		inspectCmd:    "ls -lh " + shellQuote("/private/var/log"),
 		trackChildren: true,
@@ -762,9 +715,9 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		id:           "core_dumps",
 		category:     "logs",
 		title:        "Process Core Dumps (/cores)",
-		reclaimScope: ScopeReview,
 		detail:       "Process core dump files.",
 		inspectCmd:   "ls -lh /cores",
+		excludeDupes: true,
 	})
 
 	// External volume targets when scanning an external /Volumes/* disk or a subtree within one
@@ -781,7 +734,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "volume_trashes",
 			category:       "trash",
 			title:          "Volume Trash (.Trashes)",
-			reclaimScope:   ScopeReview,
 			detail:         "Deleted files in this volume's .Trashes; empty via Finder while mounted.",
 			inspectCmd:     "ls -la " + shellQuote(trashes),
 			isCacheOrTrash: true,
@@ -792,7 +744,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "volume_spotlight",
 			category:       "system_index",
 			title:          "Volume Spotlight Index (.Spotlight-V100)",
-			reclaimScope:   ScopeReview,
 			detail:         "Spotlight index for this volume; disable indexing if unwanted.",
 			inspectCmd:     "mdutil -s " + shellQuote(volRoot),
 			cleanupCmd:     "sudo mdutil -i off " + shellQuote(volRoot),
@@ -804,7 +755,6 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:             "volume_temp_items",
 			category:       "caches",
 			title:          "Volume Temporary Items (.TemporaryItems)",
-			reclaimScope:   ScopeReview,
 			detail:         "Staging and temporary items created by Finder/apps on this volume.",
 			inspectCmd:     "ls -la " + shellQuote(tempItems),
 			isCacheOrTrash: true,
@@ -815,9 +765,9 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			id:           "timemachine_backupdb",
 			category:     "backups",
 			title:        "Time Machine Backups (Backups.backupdb)",
-			reclaimScope: ScopeReview,
 			detail:       "Time Machine backup history on this external volume; manage snapshots with tmutil.",
 			inspectCmd:   "tmutil listbackups -d " + shellQuote(volRoot),
+			excludeDupes: true,
 		})
 	}
 
@@ -896,21 +846,20 @@ func detectArtifactKind(name, fullPath string, siblingNames map[string]bool, wat
 }
 
 type artifactMeta struct {
-	title        string
-	reclaimScope string
-	detail       string
+	title  string
+	detail string
 }
 
 var artifactMetadata = map[string]artifactMeta{
-	"node_modules":        {"Node.js Dependencies (node_modules)", ScopeFull, "Reinstall anytime with npm/yarn/pnpm install."},
-	"rust-target":         {"Rust Build Artifacts (target/)", ScopeFull, "Recompile anytime with cargo build (or clean with cargo clean)."},
-	"maven-target":        {"Maven Build Artifacts (target/)", ScopeFull, "Regenerable via mvn package."},
-	"python-venv":         {"Python Virtual Environments (.venv / venv)", ScopeReview, "Recreate from pyproject.toml or requirements.txt."},
-	"swift-build":         {"SwiftPM Build Artifacts (.build/)", ScopeFull, "Regenerate with swift build."},
-	"cocoapods":           {"CocoaPods Directories (Pods/)", ScopeFull, "Regenerate with pod install."},
-	"gradle-cmake-build":  {"Gradle / CMake Build Directories (build/)", ScopeFull, "Regenerable build output directory."},
-	"js-build-cache":      {"Frontend Framework Caches (.next/.nuxt/.turbo/.parcel-cache)", ScopeFull, "Regenerable framework build caches."},
-	"terraform-providers": {"Terraform Provider Caches (.terraform/)", ScopeFull, "Re-download providers via terraform init."},
+	"node_modules":        {"Node.js Dependencies (node_modules)", "Reinstall anytime with npm/yarn/pnpm install."},
+	"rust-target":         {"Rust Build Artifacts (target/)", "Recompile anytime with cargo build (or clean with cargo clean)."},
+	"maven-target":        {"Maven Build Artifacts (target/)", "Regenerable via mvn package."},
+	"python-venv":         {"Python Virtual Environments (.venv / venv)", "Recreate from pyproject.toml or requirements.txt."},
+	"swift-build":         {"SwiftPM Build Artifacts (.build/)", "Regenerate with swift build."},
+	"cocoapods":           {"CocoaPods Directories (Pods/)", "Regenerate with pod install."},
+	"gradle-cmake-build":  {"Gradle / CMake Build Directories (build/)", "Regenerable build output directory."},
+	"js-build-cache":      {"Frontend Framework Caches (.next/.nuxt/.turbo/.parcel-cache)", "Regenerable framework build caches."},
+	"terraform-providers": {"Terraform Provider Caches (.terraform/)", "Re-download providers via terraform init."},
 }
 
 // Min-heap for bounded top-N FileEntry tracking.
@@ -952,6 +901,7 @@ type dirWorkItem struct {
 	node           *dirNode
 	watches        []watchEntry
 	insideCache    bool
+	excludeDupes   bool
 	insidePackage  bool
 	insideArtifact *artifactAcc
 	inCloud        bool
@@ -1006,20 +956,21 @@ type inodeKey struct {
 }
 
 type hardlinkFile struct {
-	key         inodeKey
-	nlink       uint64
-	isDataless  bool
-	path        string
-	name        string
-	alloc       int64
-	logical     int64
-	modTime     time.Time
-	insideCache bool
-	inCloud     bool
-	isSysOS     bool
-	watches     []watchEntry
-	artifact    *artifactAcc
-	node        *dirNode
+	key           inodeKey
+	nlink         uint64
+	isDataless    bool
+	path          string
+	name          string
+	alloc         int64
+	logical       int64
+	modTime       time.Time
+	insideCache   bool
+	insidePackage bool
+	inCloud       bool
+	isSysOS       bool
+	watches       []watchEntry
+	artifact      *artifactAcc
+	node          *dirNode
 }
 
 func initialAncestorFlags(normScan, homeDir, targetKind string) (insidePackage, inCloud, inDotDir, inExcludedRoot bool) {
@@ -1116,10 +1067,13 @@ func scanFilesystem(
 	}
 
 	initialCache := false
+	initialExcludeDupes := false
 	for _, w := range initialWatches {
 		if w.acc.spec.isCacheOrTrash {
 			initialCache = true
-			break
+		}
+		if w.acc.spec.excludeDupes {
+			initialExcludeDupes = true
 		}
 	}
 
@@ -1130,6 +1084,7 @@ func scanFilesystem(
 		node:           rootNode,
 		watches:        initialWatches,
 		insideCache:    initialCache,
+		excludeDupes:   initialExcludeDupes,
 		insidePackage:  initPkg,
 		inCloud:        initCloud,
 		inDotDir:       initDot,
@@ -1166,6 +1121,8 @@ func scanFilesystem(
 	var scannedAlloc, scannedLogic, filesScanned, dirsScanned, symlinksSkipped int64
 	var hardlinksDeduped, hardlinkSavedBytes int64
 	var datalessCount, datalessLogicBytes int64
+	var installerTotalCount, installerTotalBytes int64
+	var staleTotalCount, staleTotalBytes int64
 	var permDeniedCount, otherErrCount int64
 	var sampleErrPaths []string
 
@@ -1225,6 +1182,8 @@ func scanFilesystem(
 				localLargestHeap := &fileHeap{}
 				heap.Init(localLargestHeap)
 				var localInstallers, localStale []FileEntry
+				var localInstallerCount, localInstallerBytes int64
+				var localStaleCount, localStaleBytes int64
 				var localDupes []dupeCandidate
 				type errRec struct {
 					path string
@@ -1285,9 +1244,9 @@ func scanFilesystem(
 									id:           "bundle_" + ename,
 									category:     "backups",
 									title:        fmt.Sprintf("Backup / Disk Bundle (%s)", ename),
-									reclaimScope: ScopeReview,
 									detail:       "Sparsebundle or Time Machine backup bundle on external volume.",
 									inspectCmd:   "ls -lh " + shellQuote(cleanEPath),
+									excludeDupes: true,
 								}
 								matchedAcc = &watchedAcc{
 									spec:           spec,
@@ -1302,6 +1261,7 @@ func scanFilesystem(
 						}
 
 						childInsideCache := item.insideCache || (matchedAcc != nil && matchedAcc.spec.isCacheOrTrash)
+						childExcludeDupes := item.excludeDupes || (matchedAcc != nil && matchedAcc.spec.excludeDupes)
 						childInCloud := item.inCloud || isCloudRootDir(cleanEPath)
 						childIsPkg := item.insidePackage || isPackageBundle(ename)
 						childExclRoot := item.inExcludedRoot || isExcludedArtifactRoot(cleanEPath, homeDir, target.Kind)
@@ -1346,6 +1306,7 @@ func scanFilesystem(
 							node:           nextNode,
 							watches:        childWatches,
 							insideCache:    childInsideCache,
+							excludeDupes:   childExcludeDupes,
 							insidePackage:  childIsPkg,
 							insideArtifact: childArt,
 							inCloud:        childInCloud,
@@ -1361,20 +1322,21 @@ func scanFilesystem(
 
 					if meta.nlink > 1 {
 						hardlinks = append(hardlinks, hardlinkFile{
-							key:         inodeKey{dev: meta.dev, ino: meta.ino},
-							nlink:       meta.nlink,
-							isDataless:  meta.isDataless,
-							path:        epath,
-							name:        ename,
-							alloc:       meta.allocatedBytes,
-							logical:     meta.logicalBytes,
-							modTime:     meta.modTime,
-							insideCache: item.insideCache,
-							inCloud:     item.inCloud,
-							isSysOS:     isSysOSDir,
-							watches:     item.watches,
-							artifact:    item.insideArtifact,
-							node:        item.node,
+							key:           inodeKey{dev: meta.dev, ino: meta.ino},
+							nlink:         meta.nlink,
+							isDataless:    meta.isDataless,
+							path:          epath,
+							name:          ename,
+							alloc:         meta.allocatedBytes,
+							logical:       meta.logicalBytes,
+							modTime:       meta.modTime,
+							insideCache:   item.insideCache,
+							insidePackage: item.insidePackage,
+							inCloud:       item.inCloud,
+							isSysOS:       isSysOSDir,
+							watches:       item.watches,
+							artifact:      item.insideArtifact,
+							node:          item.node,
 						})
 						continue
 					}
@@ -1428,9 +1390,10 @@ func scanFilesystem(
 						}
 					}
 
+					isInst := isInstallerName(ename)
 					needLargest := alloc > 0 && (localLargestHeap.Len() < maxTracked || alloc > (*localLargestHeap)[0].AllocatedBytes)
-					needInstaller := alloc >= config.MinFileBytes && isInstallerName(ename) && !item.insideCache && !isSysOSDir
-					needStale := alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !item.insideCache && !isSysOSDir && !isWithin(epath, "/Applications")
+					needInstaller := alloc >= config.MinFileBytes && isInst && !item.insideCache && !isSysOSDir && !item.insidePackage && item.insideArtifact == nil
+					needStale := alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !item.insideCache && !isSysOSDir && !item.insidePackage && len(item.watches) == 0 && item.insideArtifact == nil && !isInst && !isWithin(epath, "/Applications")
 					if needLargest || needInstaller || needStale {
 						fe := FileEntry{
 							Path:           epath,
@@ -1447,14 +1410,18 @@ func scanFilesystem(
 							pushBoundedHeap(localLargestHeap, maxTracked, fe)
 						}
 						if needInstaller {
+							localInstallerCount++
+							localInstallerBytes += alloc
 							localInstallers = append(localInstallers, fe)
 						}
 						if needStale {
+							localStaleCount++
+							localStaleBytes += alloc
 							localStale = append(localStale, fe)
 						}
 					}
 
-					if !config.NoDupes && !item.insideCache && !item.inCloud && !isSysOSDir && alloc >= config.DupeMinBytes && logical >= config.DupeMinBytes {
+					if !config.NoDupes && !item.insideCache && !item.excludeDupes && !item.inCloud && !item.insidePackage && item.insideArtifact == nil && !item.inDotDir && !isSysOSDir && alloc >= config.DupeMinBytes && logical >= config.DupeMinBytes {
 						localDupes = append(localDupes, dupeCandidate{
 							path:    epath,
 							alloc:   alloc,
@@ -1491,7 +1458,6 @@ func scanFilesystem(
 				}
 				for _, wd := range localWatchDeltas {
 					wd.acc.allocatedBytes += wd.alloc
-					wd.acc.reclaimableBytes += wd.alloc
 					wd.acc.logicalBytes += wd.logic
 					wd.acc.fileCount += wd.files
 					if wd.newest.After(wd.acc.newestMtime) {
@@ -1506,7 +1472,6 @@ func scanFilesystem(
 				if item.insideArtifact != nil {
 					if localArtDeltaFiles > 0 {
 						item.insideArtifact.allocatedBytes += localArtDeltaAlloc
-						item.insideArtifact.reclaimableBytes += localArtDeltaAlloc
 						item.insideArtifact.logicalBytes += localArtDeltaLogic
 						item.insideArtifact.fileCount += localArtDeltaFiles
 					}
@@ -1517,9 +1482,13 @@ func scanFilesystem(
 				for _, fe := range *localLargestHeap {
 					pushBoundedHeap(largestHeap, maxTracked, fe)
 				}
+				installerTotalCount += localInstallerCount
+				installerTotalBytes += localInstallerBytes
 				for _, fe := range localInstallers {
 					pushBoundedHeap(installerHeap, 25, fe)
 				}
+				staleTotalCount += localStaleCount
+				staleTotalBytes += localStaleBytes
 				for _, fe := range localStale {
 					pushBoundedHeap(staleHeap, 25, fe)
 				}
@@ -1565,6 +1534,7 @@ func scanFilesystem(
 			var maxNlink uint64
 			anyDataless := false
 			anyCache := false
+			anyPkg := false
 			anySysOS := false
 			for _, l := range links {
 				if l.nlink > maxNlink {
@@ -1575,6 +1545,9 @@ func scanFilesystem(
 				}
 				if l.insideCache {
 					anyCache = true
+				}
+				if l.insidePackage {
+					anyPkg = true
 				}
 				if l.isSysOS {
 					anySysOS = true
@@ -1613,36 +1586,6 @@ func scanFilesystem(
 			ab[1]++
 			ageStats[ageKey] = ab
 
-			isSparse := isSparseAllocation(first.logical, first.alloc)
-			needLargest := first.alloc > 0 && (largestHeap.Len() < maxTracked || first.alloc > (*largestHeap)[0].AllocatedBytes)
-			needInstaller := first.alloc >= config.MinFileBytes && isInstallerName(first.name) && !anyCache && !anySysOS
-			needStale := first.alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !anyCache && !anySysOS && !isWithin(first.path, "/Applications")
-			if needLargest || needInstaller || needStale {
-				fe := FileEntry{
-					Path:           first.path,
-					AllocatedBytes: first.alloc,
-					AllocatedHuman: formatBytes(first.alloc),
-					LogicalBytes:   first.logical,
-					LogicalHuman:   formatBytes(first.logical),
-					MtimeISO:       mtimeISO,
-					AgeDays:        ageDays,
-					Category:       cat,
-					IsSparse:       isSparse,
-				}
-				if needLargest {
-					pushBoundedHeap(largestHeap, maxTracked, fe)
-				}
-				if needInstaller {
-					pushBoundedHeap(installerHeap, 25, fe)
-				}
-				if needStale {
-					pushBoundedHeap(staleHeap, 25, fe)
-				}
-			}
-
-			// Hardlinked files (nlink > 1) are excluded from duplicate-file candidates because
-			// removing a single path does not free shared blocks while other links remain.
-
 			accCount := map[*watchedAcc]uint64{}
 			accBuckets := map[*watchedAcc]map[string]bool{}
 			accHasDirect := map[*watchedAcc]bool{}
@@ -1673,6 +1616,41 @@ func scanFilesystem(
 				}
 			}
 
+			isInst := isInstallerName(first.name)
+			isSparse := isSparseAllocation(first.logical, first.alloc)
+			needLargest := first.alloc > 0 && (largestHeap.Len() < maxTracked || first.alloc > (*largestHeap)[0].AllocatedBytes)
+			needInstaller := first.alloc >= config.MinFileBytes && isInst && !anyCache && !anySysOS && !anyPkg && len(artCount) == 0
+			needStale := first.alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !anyCache && !anySysOS && !anyPkg && len(accCount) == 0 && len(artCount) == 0 && !isInst && !isWithin(first.path, "/Applications")
+			if needLargest || needInstaller || needStale {
+				fe := FileEntry{
+					Path:           first.path,
+					AllocatedBytes: first.alloc,
+					AllocatedHuman: formatBytes(first.alloc),
+					LogicalBytes:   first.logical,
+					LogicalHuman:   formatBytes(first.logical),
+					MtimeISO:       mtimeISO,
+					AgeDays:        ageDays,
+					Category:       cat,
+					IsSparse:       isSparse,
+				}
+				if needLargest {
+					pushBoundedHeap(largestHeap, maxTracked, fe)
+				}
+				if needInstaller {
+					installerTotalCount++
+					installerTotalBytes += first.alloc
+					pushBoundedHeap(installerHeap, 25, fe)
+				}
+				if needStale {
+					staleTotalCount++
+					staleTotalBytes += first.alloc
+					pushBoundedHeap(staleHeap, 25, fe)
+				}
+			}
+
+			// Hardlinked files (nlink > 1) are excluded from duplicate-file candidates because
+			// removing a single path does not free shared blocks while other links remain.
+
 			for acc, cnt := range accCount {
 				acc.allocatedBytes += first.alloc
 				acc.logicalBytes += first.logical
@@ -1687,9 +1665,7 @@ func scanFilesystem(
 					acc.directBytes += first.alloc
 				}
 				acc.hardlinkInodes[first.key] = first.alloc
-				if cnt >= maxNlink {
-					acc.reclaimableBytes += first.alloc
-				} else {
+				if cnt < maxNlink {
 					acc.sharedHardlinkBytes += first.alloc
 				}
 			}
@@ -1701,9 +1677,7 @@ func scanFilesystem(
 				if artNewest[art].After(art.newestMtime) {
 					art.newestMtime = artNewest[art]
 				}
-				if cnt >= maxNlink {
-					art.reclaimableBytes += first.alloc
-				} else {
+				if cnt < maxNlink {
 					art.sharedHardlinkBytes += first.alloc
 				}
 			}
@@ -1732,6 +1706,11 @@ func scanFilesystem(
 		return res
 	}
 
+	var dupeGroups []DuplicateGroup
+	if !config.NoDupes {
+		dupeGroups = findDuplicateGroups(dupeCandidates)
+	}
+
 	return &scanResult{
 		rootNode:              rootNode,
 		scannedAllocatedBytes: scannedAlloc,
@@ -1747,10 +1726,14 @@ func scanFilesystem(
 		ageStats:              ageStats,
 		largestFiles:          extractSorted(largestHeap, config.TopN),
 		installers:            extractSorted(installerHeap, 25),
+		installerTotalCount:   installerTotalCount,
+		installerTotalBytes:   installerTotalBytes,
 		staleLargeFiles:       extractSorted(staleHeap, 25),
+		staleTotalCount:       staleTotalCount,
+		staleTotalBytes:       staleTotalBytes,
 		watchedAccs:           watchedAccs,
 		artifactAccs:          artifactAccs,
-		dupeCandidates:        dupeCandidates,
+		duplicateGroups:       dupeGroups,
 		permissionDeniedCount: permDeniedCount,
 		otherErrorCount:       otherErrCount,
 		sampleErrorPaths:      sampleErrPaths,
@@ -1806,7 +1789,7 @@ func fullSHA256(path string) (string, bool) {
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
-func findDuplicateGroups(candidates map[int64][]dupeCandidate, maxGroups int, verifiedNonCoW bool) []DuplicateGroup {
+func findDuplicateGroups(candidates map[int64][]dupeCandidate) []DuplicateGroup {
 	sizes := make([]int64, 0, len(candidates))
 	for sz, list := range candidates {
 		if len(list) >= 2 {
@@ -1841,50 +1824,35 @@ func findDuplicateGroups(candidates map[int64][]dupeCandidate, maxGroups int, ve
 				sort.Slice(dupes, func(i, j int) bool { return dupes[i].path < dupes[j].path })
 				var totalAlloc, maxSingle int64
 				paths := make([]string, 0, len(dupes))
-				pathAllocs := make([]int64, 0, len(dupes))
 				for _, d := range dupes {
 					totalAlloc += d.alloc
 					if d.alloc > maxSingle {
 						maxSingle = d.alloc
 					}
 					paths = append(paths, d.path)
-					pathAllocs = append(pathAllocs, d.alloc)
 				}
-				estSavings := totalAlloc - maxSingle
-				if estSavings <= 0 {
+				excess := totalAlloc - maxSingle
+				if excess <= 0 {
 					continue
 				}
-				var reclaimPtr *int64
-				reclaimHuman := ""
-				if verifiedNonCoW {
-					reclaimPtr = int64Ptr(estSavings)
-					reclaimHuman = formatBytes(estSavings)
-				}
 				groups = append(groups, DuplicateGroup{
-					SHA256:                digest,
-					FileSizeBytes:         sz,
-					FileSizeHuman:         formatBytes(sz),
-					EstimatedSavingsBytes: estSavings,
-					EstimatedSavingsHuman: formatBytes(estSavings),
-					ReclaimableBytes:      reclaimPtr,
-					ReclaimableHuman:      reclaimHuman,
-					SavingsEstimated:      !verifiedNonCoW,
-					Count:                 len(dupes),
-					Paths:                 paths,
-					pathAllocs:            pathAllocs,
+					SHA256:              digest,
+					FileSizeBytes:       sz,
+					FileSizeHuman:       formatBytes(sz),
+					ObservedExcessBytes: excess,
+					ObservedExcessHuman: formatBytes(excess),
+					Count:               len(dupes),
+					Paths:               paths,
 				})
 			}
 		}
 	}
 
 	sort.Slice(groups, func(i, j int) bool {
-		if groups[i].EstimatedSavingsBytes != groups[j].EstimatedSavingsBytes {
-			return groups[i].EstimatedSavingsBytes > groups[j].EstimatedSavingsBytes
+		if groups[i].ObservedExcessBytes != groups[j].ObservedExcessBytes {
+			return groups[i].ObservedExcessBytes > groups[j].ObservedExcessBytes
 		}
 		return groups[i].Paths[0] < groups[j].Paths[0]
 	})
-	if maxGroups > 0 && len(groups) > maxGroups {
-		groups = groups[:maxGroups]
-	}
 	return groups
 }

@@ -5,12 +5,6 @@ const (
 	SFDataless    = 0x40000000
 )
 
-const (
-	ScopeFull    = "full"
-	ScopePartial = "partial"
-	ScopeReview  = "review"
-)
-
 type VolumeListing struct {
 	Name        string  `json:"name"`
 	MountPoint  string  `json:"mount_point"`
@@ -27,6 +21,8 @@ type VolumeListing struct {
 	FreeBytes   int64   `json:"free_bytes"`
 	FreeHuman   string  `json:"free_human"`
 	UsedPercent float64 `json:"used_percent"`
+	dev         uint64
+	hasDev      bool
 }
 
 type APFSVolumeInfo struct {
@@ -162,33 +158,26 @@ type FindingPath struct {
 }
 
 type Finding struct {
-	ID               string        `json:"id"`
-	Category         string        `json:"category"`
-	Title            string        `json:"title"`
-	ReclaimScope     string        `json:"reclaim_scope"`
-	ObservedBytes    int64         `json:"observed_bytes"`
-	ObservedHuman    string        `json:"observed_human"`
-	ReclaimableBytes *int64        `json:"reclaimable_bytes,omitempty"`
-	ReclaimableHuman string        `json:"reclaimable_human,omitempty"`
-	ItemCount        int64         `json:"item_count"`
-	Detail           string        `json:"detail"`
-	InspectCommand   string        `json:"inspect_command,omitempty"`
-	CleanupCommand   string        `json:"cleanup_command,omitempty"`
-	Paths            []FindingPath `json:"paths"`
+	ID             string        `json:"id"`
+	Category       string        `json:"category"`
+	Title          string        `json:"title"`
+	ObservedBytes  int64         `json:"observed_bytes"`
+	ObservedHuman  string        `json:"observed_human"`
+	ItemCount      int64         `json:"item_count"`
+	Detail         string        `json:"detail"`
+	InspectCommand string        `json:"inspect_command,omitempty"`
+	CleanupCommand string        `json:"cleanup_command,omitempty"`
+	Paths          []FindingPath `json:"paths"`
 }
 
 type DuplicateGroup struct {
-	SHA256                string   `json:"sha256"`
-	FileSizeBytes         int64    `json:"file_size_bytes"`
-	FileSizeHuman         string   `json:"file_size_human"`
-	EstimatedSavingsBytes int64    `json:"estimated_savings_bytes"`
-	EstimatedSavingsHuman string   `json:"estimated_savings_human"`
-	ReclaimableBytes      *int64   `json:"reclaimable_bytes,omitempty"`
-	ReclaimableHuman      string   `json:"reclaimable_human,omitempty"`
-	SavingsEstimated      bool     `json:"savings_estimated,omitempty"`
-	Count                 int      `json:"count"`
-	Paths                 []string `json:"paths"`
-	pathAllocs            []int64
+	SHA256              string   `json:"sha256"`
+	FileSizeBytes       int64    `json:"file_size_bytes"`
+	FileSizeHuman       string   `json:"file_size_human"`
+	ObservedExcessBytes int64    `json:"observed_excess_bytes"`
+	ObservedExcessHuman string   `json:"observed_excess_human"`
+	Count               int      `json:"count"`
+	Paths               []string `json:"paths"`
 }
 
 type AccessIssues struct {
@@ -210,10 +199,6 @@ type UnclassifiedHotspot struct {
 
 type AIHints struct {
 	DiskPressure              string                `json:"disk_pressure"`
-	VerifiedReclaimableBytes  int64                 `json:"verified_reclaimable_bytes"`
-	VerifiedReclaimableHuman  string                `json:"verified_reclaimable_human"`
-	ReviewObservedBytes       int64                 `json:"review_observed_bytes"`
-	ReviewObservedHuman       string                `json:"review_observed_human"`
 	UnclassifiedHotspots      []UnclassifiedHotspot `json:"unclassified_hotspots"`
 	UnaccountedSpaceDiagnosis []string              `json:"unaccounted_space_diagnosis"`
 	RecommendedFollowUps      []string              `json:"recommended_follow_ups"`

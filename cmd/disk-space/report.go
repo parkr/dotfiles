@@ -15,10 +15,6 @@ type explainedItem struct {
 	bytes int64
 }
 
-func int64Ptr(v int64) *int64 {
-	return &v
-}
-
 func childBucketForPath(parentKey, childKey string) string {
 	if childKey == parentKey || !isWithin(childKey, parentKey) {
 		return ""
@@ -93,10 +89,13 @@ func measureExcludedSystemPaths(target *TargetSpec, hasAPFSSiblings bool) []Excl
 	return res
 }
 
-func findEnclosingVolume(scanPath string, vols []VolumeListing) (VolumeListing, bool) {
+func findEnclosingVolume(scanPath string, targetDev uint64, hasTargetDev bool, vols []VolumeListing) (VolumeListing, bool) {
 	var best VolumeListing
 	bestLen := -1
 	for _, vol := range vols {
+		if hasTargetDev && vol.hasDev && vol.dev != targetDev {
+			continue
+		}
 		if !isWithin(scanPath, vol.MountPoint) {
 			continue
 		}
@@ -115,10 +114,9 @@ func buildFindings(
 	scan *scanResult,
 	apfsInfo *APFSInfo,
 	dockerRows []DockerRow,
-	dupeGroups []DuplicateGroup,
-	verifiedNonCoW bool,
+	isCoWFS bool,
 	now time.Time,
-) ([]Finding, map[string]bool, []explainedItem, int64) {
+) ([]Finding, map[string]bool, []explainedItem) {
 	minOptBytes := config.MinFileBytes
 
 	parentKeys := map[string]bool{}
@@ -130,7 +128,6 @@ func buildFindings(
 
 	var findings []Finding
 	coveredPaths := map[string]bool{}
-	fullCoveredPaths := map[string]bool{}
 	var explained []explainedItem
 	deductedBytes := map[string]int64{}
 	deductedFiles := map[string]int64{}
@@ -232,38 +229,21 @@ func buildFindings(
 			})
 		}
 
-		scope := acc.spec.reclaimScope
-		var reclaimPtr *int64
-		reclaimHuman := ""
-		if scope == ScopeFull {
-			if acc.reclaimableBytes > 0 {
-				reclaimPtr = int64Ptr(acc.reclaimableBytes)
-				reclaimHuman = formatBytes(acc.reclaimableBytes)
-				fullCoveredPaths[rp] = true
-				if acc.reclaimableBytes < acc.allocatedBytes {
-					scope = ScopePartial
-					detail += fmt.Sprintf(" Excludes %s hardlinked outside this directory.", formatBytes(acc.allocatedBytes-acc.reclaimableBytes))
-				}
-			} else {
-				scope = ScopeReview
-				detail += fmt.Sprintf(" All %s is hardlinked outside this directory; deleting these links frees 0 B while other links exist.", formatBytes(acc.allocatedBytes))
-			}
+		if acc.sharedHardlinkBytes > 0 {
+			detail += fmt.Sprintf(" Note: %s of observed bytes are hardlinked outside this directory and remain allocated while other links exist.", formatBytes(acc.sharedHardlinkBytes))
 		}
 
 		findings = append(findings, Finding{
-			ID:               acc.spec.id,
-			Category:         acc.spec.category,
-			Title:            acc.spec.title,
-			ReclaimScope:     scope,
-			ObservedBytes:    acc.allocatedBytes,
-			ObservedHuman:    formatBytes(acc.allocatedBytes),
-			ReclaimableBytes: reclaimPtr,
-			ReclaimableHuman: reclaimHuman,
-			ItemCount:        acc.fileCount,
-			Detail:           detail,
-			InspectCommand:   acc.spec.inspectCmd,
-			CleanupCommand:   acc.spec.cleanupCmd,
-			Paths:            pathsList,
+			ID:             acc.spec.id,
+			Category:       acc.spec.category,
+			Title:          acc.spec.title,
+			ObservedBytes:  acc.allocatedBytes,
+			ObservedHuman:  formatBytes(acc.allocatedBytes),
+			ItemCount:      acc.fileCount,
+			Detail:         detail,
+			InspectCommand: acc.spec.inspectCmd,
+			CleanupCommand: acc.spec.cleanupCmd,
+			Paths:          pathsList,
 		})
 		coveredPaths[rp] = true
 		explained = append(explained, explainedItem{rp, acc.allocatedBytes})
@@ -323,7 +303,7 @@ func buildFindings(
 		}
 	}
 
-	// 2. Umbrella parent directories (net of already-reported children; ScopeReview)
+	// 2. Umbrella parent directories (net of already-reported children)
 	pKeysSorted := make([]string, 0, len(parentKeys))
 	for k := range parentKeys {
 		pKeysSorted = append(pKeysSorted, k)
@@ -403,7 +383,6 @@ func buildFindings(
 			ID:             acc.spec.id,
 			Category:       acc.spec.category,
 			Title:          acc.spec.title,
-			ReclaimScope:   acc.spec.reclaimScope,
 			ObservedBytes:  netBytes,
 			ObservedHuman:  formatBytes(netBytes),
 			ItemCount:      itemCount,
@@ -439,7 +418,6 @@ func buildFindings(
 				ID:             "docker_live_storage",
 				Category:       "containers_vms",
 				Title:          "Docker Images, Containers & Build Cache",
-				ReclaimScope:   ScopePartial,
 				ObservedBytes:  totalObserved,
 				ObservedHuman:  formatBytes(totalObserved),
 				ItemCount:      int64(len(dockerRows)),
@@ -470,7 +448,6 @@ func buildFindings(
 			ID:             "apfs_timemachine_snapshots",
 			Category:       "apfs_snapshots",
 			Title:          fmt.Sprintf("APFS Local Time Machine Snapshots (%d)", len(tmList)),
-			ReclaimScope:   ScopePartial,
 			ObservedBytes:  0,
 			ObservedHuman:  "varies (APFS shared blocks)",
 			ItemCount:      int64(len(tmList)),
@@ -481,7 +458,7 @@ func buildFindings(
 		})
 	}
 
-	// 5. Project build artifacts (split stale vs active so active builds never count toward ReclaimableBytes)
+	// 5. Project build artifacts (split stale vs active for review)
 	byKind := map[string][]*artifactAcc{}
 	for _, art := range scan.artifactAccs {
 		if art.allocatedBytes > 0 {
@@ -498,11 +475,11 @@ func buildFindings(
 		instances := byKind[kind]
 		meta, ok := artifactMetadata[kind]
 		if !ok {
-			meta = artifactMeta{"Build Artifacts (" + kind + ")", ScopeFull, "Regenerable build directories."}
+			meta = artifactMeta{"Build Artifacts (" + kind + ")", "Regenerable build directories."}
 		}
 
 		var staleInst, activeInst []*artifactAcc
-		var staleBytes, staleReclaimBytes, activeBytes int64
+		var staleBytes, staleSharedBytes, activeBytes int64
 		for _, inst := range instances {
 			coveredPaths[inst.path] = true
 			explained = append(explained, explainedItem{inst.path, inst.allocatedBytes})
@@ -510,7 +487,7 @@ func buildFindings(
 			if ageD >= config.StaleDays {
 				staleInst = append(staleInst, inst)
 				staleBytes += inst.allocatedBytes
-				staleReclaimBytes += inst.reclaimableBytes
+				staleSharedBytes += inst.sharedHardlinkBytes
 			} else {
 				activeInst = append(activeInst, inst)
 				activeBytes += inst.allocatedBytes
@@ -541,40 +518,19 @@ func buildFindings(
 		}
 
 		if staleBytes >= minOptBytes {
-			var reclaimPtr *int64
-			reclaimHuman := ""
-			scope := meta.reclaimScope
 			detail := fmt.Sprintf("%s %d stale directory(s) untouched >= %dd.", meta.detail, len(staleInst), config.StaleDays)
-			if scope == ScopeFull {
-				if staleReclaimBytes > 0 {
-					reclaimPtr = int64Ptr(staleReclaimBytes)
-					reclaimHuman = formatBytes(staleReclaimBytes)
-					for _, inst := range staleInst {
-						if inst.reclaimableBytes > 0 {
-							fullCoveredPaths[inst.path] = true
-						}
-					}
-					if staleReclaimBytes < staleBytes {
-						scope = ScopePartial
-						detail += fmt.Sprintf(" Excludes %s hardlinked outside these stale directories.", formatBytes(staleBytes-staleReclaimBytes))
-					}
-				} else {
-					scope = ScopeReview
-					detail += fmt.Sprintf(" All %s is hardlinked outside these stale directories; deleting them frees 0 B while other links exist.", formatBytes(staleBytes))
-				}
+			if staleSharedBytes > 0 {
+				detail += fmt.Sprintf(" Note: %s of observed bytes are hardlinked outside these stale directories and remain allocated while other links exist.", formatBytes(staleSharedBytes))
 			}
 			findings = append(findings, Finding{
-				ID:               "artifact_" + kind,
-				Category:         "build_artifacts",
-				Title:            meta.title,
-				ReclaimScope:     scope,
-				ObservedBytes:    staleBytes,
-				ObservedHuman:    formatBytes(staleBytes),
-				ReclaimableBytes: reclaimPtr,
-				ReclaimableHuman: reclaimHuman,
-				ItemCount:        int64(len(staleInst)),
-				Detail:           detail,
-				Paths:            buildPaths(staleInst, true),
+				ID:            "artifact_" + kind,
+				Category:      "build_artifacts",
+				Title:         meta.title,
+				ObservedBytes: staleBytes,
+				ObservedHuman: formatBytes(staleBytes),
+				ItemCount:     int64(len(staleInst)),
+				Detail:        detail,
+				Paths:         buildPaths(staleInst, true),
 			})
 		}
 
@@ -583,7 +539,6 @@ func buildFindings(
 				ID:            "artifact_" + kind + "_active",
 				Category:      "build_artifacts",
 				Title:         meta.title + " (Active)",
-				ReclaimScope:  ScopeReview,
 				ObservedBytes: activeBytes,
 				ObservedHuman: formatBytes(activeBytes),
 				ItemCount:     int64(len(activeInst)),
@@ -593,147 +548,81 @@ func buildFindings(
 		}
 	}
 
-	// 6. Verified duplicate large files (uncovered excess copies only; estimated on CoW/unverified filesystems)
-	if len(dupeGroups) > 0 {
-		var totalUncoveredSavings int64
-		var uncoveredExtraCopies int64
-		var uncoveredGroupCount int
-		dupePaths := make([]FindingPath, 0, min(10, len(dupeGroups)))
-		for _, g := range dupeGroups {
-			var uncoveredPaths []string
-			var uncoveredSum, uncoveredMax int64
-			for idx, p := range g.Paths {
-				inFull := false
-				for fp := range fullCoveredPaths {
-					if isWithin(p, fp) {
-						inFull = true
-						break
-					}
-				}
-				if inFull {
-					continue
-				}
-				var alloc int64
-				if idx < len(g.pathAllocs) {
-					alloc = g.pathAllocs[idx]
-				}
-				uncoveredPaths = append(uncoveredPaths, p)
-				uncoveredSum += alloc
-				if alloc > uncoveredMax {
-					uncoveredMax = alloc
-				}
-			}
-			if len(uncoveredPaths) < 2 {
-				continue
-			}
-			groupSavings := uncoveredSum - uncoveredMax
-			if groupSavings <= 0 {
-				continue
-			}
-			totalUncoveredSavings += groupSavings
-			uncoveredExtraCopies += int64(len(uncoveredPaths) - 1)
-			uncoveredGroupCount++
-			if len(dupePaths) < 10 {
+	// 6. Duplicate large files (observed excess computed across all groups; top 20 displayed in report.DuplicateGroups)
+	if len(scan.duplicateGroups) > 0 {
+		var totalExcess int64
+		var totalExtraCopies int64
+		totalGroups := len(scan.duplicateGroups)
+		dupePaths := make([]FindingPath, 0, min(10, totalGroups))
+		for i, g := range scan.duplicateGroups {
+			totalExcess += g.ObservedExcessBytes
+			totalExtraCopies += int64(g.Count - 1)
+			if i < 10 {
 				dupePaths = append(dupePaths, FindingPath{
-					Path:      fmt.Sprintf("%s (and %d duplicate(s))", uncoveredPaths[0], len(uncoveredPaths)-1),
-					SizeBytes: groupSavings,
-					SizeHuman: formatBytes(groupSavings),
+					Path:      fmt.Sprintf("%s (and %d duplicate(s))", g.Paths[0], g.Count-1),
+					SizeBytes: g.ObservedExcessBytes,
+					SizeHuman: g.ObservedExcessHuman,
 				})
 			}
 		}
-		if totalUncoveredSavings > 0 {
-			scope := ScopeReview
-			var reclaimPtr *int64
-			reclaimHuman := ""
-			detail := "Byte-identical files verified with SHA-256, but copy-on-write/unverified filesystems may share extents across distinct inodes; savings are an upper-bound estimate rather than guaranteed physical bytes."
-			if verifiedNonCoW {
-				scope = ScopeFull
-				reclaimPtr = int64Ptr(totalUncoveredSavings)
-				reclaimHuman = formatBytes(totalUncoveredSavings)
-				detail = "Byte-identical files verified with SHA-256 on a non-copy-on-write filesystem; keeping one copy reclaims the uncovered duplicates."
+		if totalExcess > 0 {
+			detail := "Byte-identical files outside caches, packages, artifacts, cloud drives, and hidden directories; review before deleting any copy."
+			if isCoWFS {
+				detail += " On copy-on-write/unverified filesystems, clones may share extents across distinct inodes, so deleting one copy may free less than the observed excess."
+			}
+			if totalGroups > 20 {
+				detail += " Showing top 20 groups in duplicate_groups."
 			}
 			findings = append(findings, Finding{
-				ID:               "duplicate_large_files",
-				Category:         "duplicates",
-				Title:            fmt.Sprintf("Duplicate Large Files (%d groups)", uncoveredGroupCount),
-				ReclaimScope:     scope,
-				ObservedBytes:    totalUncoveredSavings,
-				ObservedHuman:    formatBytes(totalUncoveredSavings),
-				ReclaimableBytes: reclaimPtr,
-				ReclaimableHuman: reclaimHuman,
-				ItemCount:        uncoveredExtraCopies,
-				Detail:           detail,
-				Paths:            dupePaths,
+				ID:            "duplicate_large_files",
+				Category:      "duplicates",
+				Title:         fmt.Sprintf("Duplicate Large Files (%d groups)", totalGroups),
+				ObservedBytes: totalExcess,
+				ObservedHuman: formatBytes(totalExcess),
+				ItemCount:     totalExtraCopies,
+				Detail:        detail,
+				Paths:         dupePaths,
 			})
 		}
 	}
 
-	// 7. Large installers (.dmg / .pkg / .iso / .mpkg; ScopeReview so never double-counted with Downloads/duplicates)
-	if len(scan.installers) > 0 {
-		var instTotal int64
-		for _, f := range scan.installers {
-			instTotal += f.AllocatedBytes
-		}
-		if instTotal >= minOptBytes {
-			limit := min(15, len(scan.installers))
-			instPaths := make([]FindingPath, 0, limit)
-			for i := 0; i < limit; i++ {
-				f := scan.installers[i]
-				a := f.AgeDays
-				instPaths = append(instPaths, FindingPath{
-					Path:      f.Path,
-					SizeBytes: f.AllocatedBytes,
-					SizeHuman: f.AllocatedHuman,
-					AgeDays:   &a,
-					Stale:     f.AgeDays >= config.StaleDays,
-				})
-			}
-			findings = append(findings, Finding{
-				ID:            "large_installers",
-				Category:      "installers",
-				Title:         fmt.Sprintf("Disk Images & Installer Packages (%d)", len(scan.installers)),
-				ReclaimScope:  ScopeReview,
-				ObservedBytes: instTotal,
-				ObservedHuman: formatBytes(instTotal),
-				ItemCount:     int64(len(scan.installers)),
-				Detail:        "Large .dmg/.pkg/.iso/.mpkg files; often safe to delete after installation.",
-				Paths:         instPaths,
+	// 7. Large installers (.dmg / .pkg / .iso / .mpkg; exact counts and byte totals)
+	if scan.installerTotalCount > 0 && scan.installerTotalBytes >= minOptBytes {
+		limit := min(15, len(scan.installers))
+		instPaths := make([]FindingPath, 0, limit)
+		for i := 0; i < limit; i++ {
+			f := scan.installers[i]
+			a := f.AgeDays
+			instPaths = append(instPaths, FindingPath{
+				Path:      f.Path,
+				SizeBytes: f.AllocatedBytes,
+				SizeHuman: f.AllocatedHuman,
+				AgeDays:   &a,
+				Stale:     f.AgeDays >= config.StaleDays,
 			})
 		}
+		findings = append(findings, Finding{
+			ID:            "large_installers",
+			Category:      "installers",
+			Title:         fmt.Sprintf("Disk Images & Installer Packages (%d)", scan.installerTotalCount),
+			ObservedBytes: scan.installerTotalBytes,
+			ObservedHuman: formatBytes(scan.installerTotalBytes),
+			ItemCount:     scan.installerTotalCount,
+			Detail:        "Large .dmg/.pkg/.iso/.mpkg files outside caches, packages, and artifacts; review before removing (may overlap with watched directories such as ~/Downloads).",
+			Paths:         instPaths,
+		})
 	}
 
-	// 8. Stale large files outside known watched/artifact paths and installers (ScopeReview)
-	installerSet := map[string]bool{}
-	for _, f := range scan.installers {
-		installerSet[f.Path] = true
-	}
-	var filteredStale []FileEntry
-	var staleTotal int64
-	for _, f := range scan.staleLargeFiles {
-		if installerSet[f.Path] {
-			continue
-		}
-		covered := false
-		for cp := range coveredPaths {
-			if isWithin(f.Path, cp) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
-			filteredStale = append(filteredStale, f)
-			staleTotal += f.AllocatedBytes
-		}
-	}
-	if len(filteredStale) > 0 && staleTotal >= minOptBytes {
+	// 8. Stale large files outside watched/artifact/package paths and installers (exact counts and byte totals)
+	if scan.staleTotalCount > 0 && scan.staleTotalBytes >= minOptBytes {
 		staleThresh := config.StaleDays
 		if !config.StaleDaysExplicit && staleThresh < 180 {
 			staleThresh = 180
 		}
-		limit := min(15, len(filteredStale))
+		limit := min(15, len(scan.staleLargeFiles))
 		stalePaths := make([]FindingPath, 0, limit)
 		for i := 0; i < limit; i++ {
-			f := filteredStale[i]
+			f := scan.staleLargeFiles[i]
 			a := f.AgeDays
 			stalePaths = append(stalePaths, FindingPath{
 				Path:      f.Path,
@@ -747,34 +636,22 @@ func buildFindings(
 			ID:            "stale_large_files",
 			Category:      "stale_files",
 			Title:         fmt.Sprintf("Stale Large Files (>= %dd untouched)", staleThresh),
-			ReclaimScope:  ScopeReview,
-			ObservedBytes: staleTotal,
-			ObservedHuman: formatBytes(staleTotal),
-			ItemCount:     int64(len(filteredStale)),
-			Detail:        "Large files untouched for a long time outside system directories and known caches.",
+			ObservedBytes: scan.staleTotalBytes,
+			ObservedHuman: formatBytes(scan.staleTotalBytes),
+			ItemCount:     scan.staleTotalCount,
+			Detail:        "Large files untouched for a long time outside system directories, packages, artifacts, installers, and watched directories.",
 			Paths:         stalePaths,
 		})
 	}
 
-	scopeRank := map[string]int{ScopeFull: 0, ScopePartial: 1, ScopeReview: 2}
 	sort.Slice(findings, func(i, j int) bool {
 		if findings[i].ObservedBytes != findings[j].ObservedBytes {
 			return findings[i].ObservedBytes > findings[j].ObservedBytes
 		}
-		if scopeRank[findings[i].ReclaimScope] != scopeRank[findings[j].ReclaimScope] {
-			return scopeRank[findings[i].ReclaimScope] < scopeRank[findings[j].ReclaimScope]
-		}
 		return findings[i].Title < findings[j].Title
 	})
 
-	var verifiedReclaim int64
-	for _, f := range findings {
-		if f.ReclaimableBytes != nil {
-			verifiedReclaim += *f.ReclaimableBytes
-		}
-	}
-
-	return findings, coveredPaths, explained, verifiedReclaim
+	return findings, coveredPaths, explained
 }
 
 func explainedBytesUnder(dirPath string, items []explainedItem) int64 {
@@ -966,7 +843,7 @@ func buildReport(
 				}
 				deviceNode = plistString(info, "DeviceNode")
 				devID := plistString(info, "DeviceIdentifier")
-				if target.Kind != "boot" {
+				if target.Kind == "external" {
 					if vn := plistString(info, "VolumeName"); vn != "" {
 						volName = vn
 					}
@@ -1001,8 +878,8 @@ func buildReport(
 				}
 			}
 		} else {
-			if vol, ok := findEnclosingVolume(target.ScanPath, listVolumes(false, target.VolumesDir)); ok {
-				if vol.Filesystem != "" && vol.Filesystem != "unknown" {
+			if vol, ok := findEnclosingVolume(target.ScanPath, target.RootDev, true, listVolumes(false, target.VolumesDir)); ok {
+				if fsType == "unknown" && vol.Filesystem != "" && vol.Filesystem != "unknown" {
 					fsType = vol.Filesystem
 				}
 				deviceNode = vol.Device
@@ -1046,17 +923,17 @@ func buildReport(
 		}
 	}
 
-	verifiedNonCoW := isNonCopyOnWriteFS(fsType)
-	var dupeGroups []DuplicateGroup
-	if !config.NoDupes {
-		dupeGroups = findDuplicateGroups(scan.dupeCandidates, 20, verifiedNonCoW)
+	isCoWFS := !isNonCopyOnWriteFS(fsType)
+	displayDupes := scan.duplicateGroups
+	if len(displayDupes) > 20 {
+		displayDupes = displayDupes[:20]
 	}
-	if dupeGroups == nil {
-		dupeGroups = []DuplicateGroup{}
+	if displayDupes == nil {
+		displayDupes = []DuplicateGroup{}
 	}
 
-	findings, coveredPaths, explained, verifiedReclaim := buildFindings(
-		target, config, scan, apfsInfo, dockerRows, dupeGroups, verifiedNonCoW, now,
+	findings, coveredPaths, explained := buildFindings(
+		target, config, scan, apfsInfo, dockerRows, isCoWFS, now,
 	)
 
 	var hotspots []UnclassifiedHotspot
@@ -1118,17 +995,6 @@ func buildReport(
 			PercentOfScanned: pct,
 			FileCount:        st[1],
 		})
-	}
-
-	var reviewObserved int64
-	for _, f := range findings {
-		if f.ReclaimableBytes != nil {
-			if f.ObservedBytes > *f.ReclaimableBytes {
-				reviewObserved += f.ObservedBytes - *f.ReclaimableBytes
-			}
-		} else {
-			reviewObserved += f.ObservedBytes
-		}
 	}
 
 	diagnosis := []string{}
@@ -1244,7 +1110,7 @@ func buildReport(
 		LargestFiles:    largestFiles,
 		FileCategories:  fileCategories,
 		AgeDistribution: ageDist,
-		DuplicateGroups: dupeGroups,
+		DuplicateGroups: displayDupes,
 		AccessIssues: AccessIssues{
 			PermissionDeniedCount: scan.permissionDeniedCount,
 			OtherErrorCount:       scan.otherErrorCount,
@@ -1253,10 +1119,6 @@ func buildReport(
 		},
 		AIAnalysisHints: AIHints{
 			DiskPressure:              diskPressureLevel(usedPct),
-			VerifiedReclaimableBytes:  verifiedReclaim,
-			VerifiedReclaimableHuman:  formatBytes(verifiedReclaim),
-			ReviewObservedBytes:       reviewObserved,
-			ReviewObservedHuman:       formatBytes(reviewObserved),
 			UnclassifiedHotspots:      hotspots,
 			UnaccountedSpaceDiagnosis: diagnosis,
 			RecommendedFollowUps:      followUps,
