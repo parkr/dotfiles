@@ -190,7 +190,7 @@ func formatText(report *Report, useColor bool) string {
 
 	lines = append(lines, styleText("Cleanup & Storage Findings", "1;34", useColor))
 	lines = append(lines, fmt.Sprintf(
-		"  Verified Reclaimable (safe caches / stale build / dupes): %s  |  Needs Review / Partial Observed: %s",
+		"  Verified Reclaimable: %s  |  Needs Review / Partial Observed: %s",
 		styleText(hints.VerifiedReclaimableHuman, "32", useColor),
 		styleText(hints.ReviewObservedHuman, "33", useColor),
 	))
@@ -205,7 +205,11 @@ func formatText(report *Report, useColor bool) string {
 			tag := styleText("["+strings.ToUpper(f.ReclaimScope)+"]", sColor, useColor)
 			sizeStr := f.ObservedHuman + " observed"
 			if f.ReclaimableBytes != nil {
-				sizeStr = f.ReclaimableHuman + " reclaimable"
+				if *f.ReclaimableBytes < f.ObservedBytes {
+					sizeStr = fmt.Sprintf("%s reclaimable of %s observed", f.ReclaimableHuman, f.ObservedHuman)
+				} else {
+					sizeStr = f.ReclaimableHuman + " reclaimable"
+				}
 			}
 			lines = append(lines, fmt.Sprintf("  %2d. %s %s -- %s (%d items)", idx+1, tag, styleText(f.Title, "1", useColor), sizeStr, f.ItemCount))
 			lines = append(lines, "      "+f.Detail)
@@ -259,9 +263,25 @@ func formatText(report *Report, useColor bool) string {
 	lines = append(lines, "")
 
 	if len(report.DuplicateGroups) > 0 {
-		lines = append(lines, styleText("Verified Duplicate Large Files", "1;34", useColor))
+		hasEstimated := false
 		for _, g := range report.DuplicateGroups {
-			lines = append(lines, fmt.Sprintf("  %s reclaimable (%dx %s, sha256:%s)", g.ReclaimableHuman, g.Count, g.FileSizeHuman, g.SHA256[:min(12, len(g.SHA256))]))
+			if g.SavingsEstimated || g.ReclaimableBytes == nil {
+				hasEstimated = true
+				break
+			}
+		}
+		heading := "Verified Duplicate Large Files"
+		if hasEstimated {
+			heading = "Duplicate Large Files (Estimated — CoW/Unverified FS)"
+		}
+		lines = append(lines, styleText(heading, "1;34", useColor))
+		for _, g := range report.DuplicateGroups {
+			shortHash := g.SHA256[:min(12, len(g.SHA256))]
+			if g.SavingsEstimated || g.ReclaimableBytes == nil {
+				lines = append(lines, fmt.Sprintf("  up to %s estimated (%dx %s, sha256:%s; clones may share blocks)", g.EstimatedSavingsHuman, g.Count, g.FileSizeHuman, shortHash))
+			} else {
+				lines = append(lines, fmt.Sprintf("  %s reclaimable (%dx %s, sha256:%s)", g.ReclaimableHuman, g.Count, g.FileSizeHuman, shortHash))
+			}
 			for _, dp := range g.Paths {
 				lines = append(lines, "    - "+dp)
 			}
@@ -455,9 +475,25 @@ func formatAI(report *Report) string {
 	lines = append(lines, "")
 
 	if len(report.DuplicateGroups) > 0 {
-		lines = append(lines, "## Verified Duplicate Large Files", "")
+		hasEstimated := false
 		for _, g := range report.DuplicateGroups {
-			lines = append(lines, fmt.Sprintf("- **%s reclaimable** (%d copies x %s, `sha256:%s`):", g.ReclaimableHuman, g.Count, g.FileSizeHuman, g.SHA256[:min(16, len(g.SHA256))]))
+			if g.SavingsEstimated || g.ReclaimableBytes == nil {
+				hasEstimated = true
+				break
+			}
+		}
+		if hasEstimated {
+			lines = append(lines, "## Duplicate Large Files (Estimated — CoW/Unverified Filesystem)", "")
+		} else {
+			lines = append(lines, "## Verified Duplicate Large Files", "")
+		}
+		for _, g := range report.DuplicateGroups {
+			shortHash := g.SHA256[:min(16, len(g.SHA256))]
+			if g.SavingsEstimated || g.ReclaimableBytes == nil {
+				lines = append(lines, fmt.Sprintf("- **up to %s estimated** (%d copies x %s, `sha256:%s`; CoW clones may share blocks):", g.EstimatedSavingsHuman, g.Count, g.FileSizeHuman, shortHash))
+			} else {
+				lines = append(lines, fmt.Sprintf("- **%s reclaimable** (%d copies x %s, `sha256:%s`):", g.ReclaimableHuman, g.Count, g.FileSizeHuman, shortHash))
+			}
 			for _, dp := range g.Paths {
 				lines = append(lines, fmt.Sprintf("  - `%s`", dp))
 			}

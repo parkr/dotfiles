@@ -178,13 +178,17 @@ type Finding struct {
 }
 
 type DuplicateGroup struct {
-	SHA256           string   `json:"sha256"`
-	FileSizeBytes    int64    `json:"file_size_bytes"`
-	FileSizeHuman    string   `json:"file_size_human"`
-	ReclaimableBytes int64    `json:"reclaimable_bytes"`
-	ReclaimableHuman string   `json:"reclaimable_human"`
-	Count            int      `json:"count"`
-	Paths            []string `json:"paths"`
+	SHA256                string   `json:"sha256"`
+	FileSizeBytes         int64    `json:"file_size_bytes"`
+	FileSizeHuman         string   `json:"file_size_human"`
+	EstimatedSavingsBytes int64    `json:"estimated_savings_bytes"`
+	EstimatedSavingsHuman string   `json:"estimated_savings_human"`
+	ReclaimableBytes      *int64   `json:"reclaimable_bytes,omitempty"`
+	ReclaimableHuman      string   `json:"reclaimable_human,omitempty"`
+	SavingsEstimated      bool     `json:"savings_estimated,omitempty"`
+	Count                 int      `json:"count"`
+	Paths                 []string `json:"paths"`
+	pathAllocs            []int64
 }
 
 type AccessIssues struct {

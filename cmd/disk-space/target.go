@@ -172,6 +172,16 @@ func mountPointFor(path string) string {
 	}
 }
 
+func isNonCopyOnWriteFS(fsType string) bool {
+	switch strings.ToLower(strings.TrimSpace(fsType)) {
+	case "ext2", "ext3", "ext4", "tmpfs", "hfs", "hfs+", "hfsplus",
+		"exfat", "msdos", "vfat", "fat", "fat32", "ntfs", "ntfs3":
+		return true
+	default:
+		return false
+	}
+}
+
 func isSparseAllocation(logicalBytes, allocatedBytes int64) bool {
 	if logicalBytes <= 0 {
 		return false

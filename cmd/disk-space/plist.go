@@ -220,6 +220,7 @@ func parseAPFSList(data []byte, targetDeviceID string, isBoot bool) (*APFSInfo, 
 
 	cleanDev := strings.TrimPrefix(targetDeviceID, "/dev/")
 	var matched map[string]any
+	var roleFallback map[string]any
 
 	for _, item := range rawContainers {
 		c, ok := item.(map[string]any)
@@ -252,10 +253,13 @@ func parseAPFSList(data []byte, targetDeviceID string, isBoot bool) (*APFSInfo, 
 		if matched != nil {
 			break
 		}
-		if isBoot && rolesSeen["Data"] && rolesSeen["System"] {
-			matched = c
-			break
+		if isBoot && roleFallback == nil && rolesSeen["Data"] && rolesSeen["System"] {
+			roleFallback = c
 		}
+	}
+
+	if matched == nil {
+		matched = roleFallback
 	}
 
 	if matched == nil {

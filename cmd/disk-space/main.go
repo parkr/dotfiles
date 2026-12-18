@@ -41,29 +41,40 @@ func isStdoutTTY() bool {
 // reorderFlags allows positional target to appear before or after flags (e.g. `disk-space /Volumes/T7 --format ai`).
 func reorderFlags(args []string) []string {
 	valueFlags := map[string]bool{
-		"-f": true, "--format": true,
-		"-o": true, "--output": true,
-		"--top": true, "--depth": true,
-		"--min-dir-mb": true, "--min-file-mb": true,
-		"--stale-days": true, "--dupe-min-mb": true,
-		"--workers": true,
+		"f": true, "format": true,
+		"o": true, "output": true,
+		"top": true, "depth": true,
+		"min-dir-mb": true, "min-file-mb": true,
+		"stale-days": true, "dupe-min-mb": true,
+		"workers": true,
 	}
 	var flags, positional []string
+	sawTerminator := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			sawTerminator = true
 			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
+			if !strings.Contains(arg, "=") {
+				name := arg[1:]
+				if strings.HasPrefix(name, "-") {
+					name = name[1:]
+				}
+				if valueFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
 			}
 			continue
 		}
 		positional = append(positional, arg)
+	}
+	if sawTerminator {
+		flags = append(flags, "--")
 	}
 	return append(flags, positional...)
 }
@@ -168,12 +179,11 @@ func run(args []string) int {
 	}
 
 	staleExplicit := false
-	for _, a := range reordered {
-		if a == "--stale-days" || strings.HasPrefix(a, "--stale-days=") {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "stale-days" {
 			staleExplicit = true
-			break
 		}
-	}
+	})
 
 	cfg := ScanConfig{
 		TopN:              topN,

@@ -45,6 +45,7 @@ type dirNode struct {
 
 type watchedSpec struct {
 	key            string
+	scopedPath     string
 	id             string
 	category       string
 	title          string
@@ -57,22 +58,35 @@ type watchedSpec struct {
 	trackChildren  bool
 }
 
+func (s *watchedSpec) reportPath() string {
+	if s.scopedPath != "" {
+		return s.scopedPath
+	}
+	return s.key
+}
+
 type watchedAcc struct {
-	spec           *watchedSpec
-	allocatedBytes int64
-	logicalBytes   int64
-	fileCount      int64
-	newestMtime    time.Time
-	children       map[string]int64
+	spec                *watchedSpec
+	allocatedBytes      int64
+	reclaimableBytes    int64
+	sharedHardlinkBytes int64
+	directBytes         int64
+	logicalBytes        int64
+	fileCount           int64
+	newestMtime         time.Time
+	children            map[string]int64
+	hardlinkInodes      map[inodeKey]int64
 }
 
 type artifactAcc struct {
-	path           string
-	kind           string
-	allocatedBytes int64
-	logicalBytes   int64
-	fileCount      int64
-	newestMtime    time.Time
+	path                string
+	kind                string
+	allocatedBytes      int64
+	reclaimableBytes    int64
+	sharedHardlinkBytes int64
+	logicalBytes        int64
+	fileCount           int64
+	newestMtime         time.Time
 }
 
 type dupeCandidate struct {
@@ -150,16 +164,31 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		}
 	}
 
+	normScan := filepath.Clean(target.ScanPath)
 	out := map[string]*watchedSpec{}
 	add := func(s *watchedSpec) {
 		s.key = filepath.Clean(s.key)
 		if s.parentKey != "" {
 			s.parentKey = filepath.Clean(s.parentKey)
 		}
-		if !isWithin(s.key, target.ScanPath) {
+		if isWithin(s.key, normScan) {
+			out[s.key] = s
 			return
 		}
-		out[s.key] = s
+		if isWithin(normScan, s.key) {
+			scoped := *s
+			scoped.scopedPath = normScan
+			scoped.cleanupCmd = ""
+			if scoped.inspectCmd != "" {
+				parts := strings.Fields(scoped.inspectCmd)
+				if len(parts) >= 2 && parts[0] == "ls" {
+					scoped.inspectCmd = parts[0] + " " + parts[1] + " " + shellQuote(normScan)
+				} else {
+					scoped.inspectCmd = "ls -lh " + shellQuote(normScan)
+				}
+			}
+			out[s.key] = &scoped
+		}
 	}
 
 	if homeDir != "" {
@@ -738,9 +767,15 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 		inspectCmd:   "ls -lh /cores",
 	})
 
-	// External volume targets ONLY when scanning an external /Volumes/* disk
+	// External volume targets when scanning an external /Volumes/* disk or a subtree within one
+	volRoot := ""
 	if target.Kind == "external" {
-		trashes := filepath.Join(target.ScanPath, ".Trashes")
+		volRoot = normScan
+	} else if target.IsDarwin && target.MountPoint != "/" && isWithin(target.MountPoint, target.VolumesDir) {
+		volRoot = target.MountPoint
+	}
+	if volRoot != "" {
+		trashes := filepath.Join(volRoot, ".Trashes")
 		add(&watchedSpec{
 			key:            trashes,
 			id:             "volume_trashes",
@@ -751,7 +786,7 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			inspectCmd:     "ls -la " + shellQuote(trashes),
 			isCacheOrTrash: true,
 		})
-		spotlight := filepath.Join(target.ScanPath, ".Spotlight-V100")
+		spotlight := filepath.Join(volRoot, ".Spotlight-V100")
 		add(&watchedSpec{
 			key:            spotlight,
 			id:             "volume_spotlight",
@@ -759,11 +794,11 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			title:          "Volume Spotlight Index (.Spotlight-V100)",
 			reclaimScope:   ScopeReview,
 			detail:         "Spotlight index for this volume; disable indexing if unwanted.",
-			inspectCmd:     "mdutil -s " + shellQuote(target.ScanPath),
-			cleanupCmd:     "sudo mdutil -i off " + shellQuote(target.ScanPath),
+			inspectCmd:     "mdutil -s " + shellQuote(volRoot),
+			cleanupCmd:     "sudo mdutil -i off " + shellQuote(volRoot),
 			isCacheOrTrash: true,
 		})
-		tempItems := filepath.Join(target.ScanPath, ".TemporaryItems")
+		tempItems := filepath.Join(volRoot, ".TemporaryItems")
 		add(&watchedSpec{
 			key:            tempItems,
 			id:             "volume_temp_items",
@@ -774,7 +809,7 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			inspectCmd:     "ls -la " + shellQuote(tempItems),
 			isCacheOrTrash: true,
 		})
-		backupDB := filepath.Join(target.ScanPath, "Backups.backupdb")
+		backupDB := filepath.Join(volRoot, "Backups.backupdb")
 		add(&watchedSpec{
 			key:          backupDB,
 			id:           "timemachine_backupdb",
@@ -782,7 +817,7 @@ func buildWatchedSpecs(target *TargetSpec, homeDir string) map[string]*watchedSp
 			title:        "Time Machine Backups (Backups.backupdb)",
 			reclaimScope: ScopeReview,
 			detail:       "Time Machine backup history on this external volume; manage snapshots with tmutil.",
-			inspectCmd:   "tmutil listbackups -d " + shellQuote(target.ScanPath),
+			inspectCmd:   "tmutil listbackups -d " + shellQuote(volRoot),
 		})
 	}
 
@@ -972,6 +1007,8 @@ type inodeKey struct {
 
 type hardlinkFile struct {
 	key         inodeKey
+	nlink       uint64
+	isDataless  bool
 	path        string
 	name        string
 	alloc       int64
@@ -983,6 +1020,31 @@ type hardlinkFile struct {
 	watches     []watchEntry
 	artifact    *artifactAcc
 	node        *dirNode
+}
+
+func initialAncestorFlags(normScan, homeDir, targetKind string) (insidePackage, inCloud, inDotDir, inExcludedRoot bool) {
+	cur := filepath.Clean(normScan)
+	for {
+		base := filepath.Base(cur)
+		if isPackageBundle(base) {
+			insidePackage = true
+		}
+		if isCloudRootDir(cur) {
+			inCloud = true
+		}
+		if isExcludedArtifactRoot(cur, homeDir, targetKind) {
+			inExcludedRoot = true
+		}
+		if strings.HasPrefix(base, ".") && base != "." && base != ".." {
+			inDotDir = true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return insidePackage, inCloud, inDotDir, inExcludedRoot
 }
 
 type watchDelta struct {
@@ -1038,8 +1100,9 @@ func scanFilesystem(
 	watchedKeys := make(map[string]bool, len(watchedSpecs))
 	for k, sp := range watchedSpecs {
 		watchedAccs[k] = &watchedAcc{
-			spec:     sp,
-			children: map[string]int64{},
+			spec:           sp,
+			children:       map[string]int64{},
+			hardlinkInodes: map[inodeKey]int64{},
 		}
 		watchedKeys[k] = true
 	}
@@ -1048,13 +1111,7 @@ func scanFilesystem(
 	var initialWatches []watchEntry
 	for k, acc := range watchedAccs {
 		if isWithin(normScan, k) {
-			bucket := ""
-			if acc.spec.trackChildren && normScan != k {
-				if rel, err := filepath.Rel(k, normScan); err == nil {
-					bucket = strings.SplitN(rel, string(filepath.Separator), 2)[0]
-				}
-			}
-			initialWatches = append(initialWatches, watchEntry{acc: acc, bucket: bucket})
+			initialWatches = append(initialWatches, watchEntry{acc: acc, bucket: ""})
 		}
 	}
 
@@ -1066,19 +1123,21 @@ func scanFilesystem(
 		}
 	}
 
+	initPkg, initCloud, initDot, initExcl := initialAncestorFlags(normScan, homeDir, target.Kind)
 	initial := dirWorkItem{
 		path:           target.ScanPath,
 		depth:          0,
 		node:           rootNode,
 		watches:        initialWatches,
 		insideCache:    initialCache,
-		insidePackage:  isPackageBundle(filepath.Base(target.ScanPath)),
-		inCloud:        isCloudRootDir(normScan),
-		inExcludedRoot: isExcludedArtifactRoot(normScan, homeDir, target.Kind),
+		insidePackage:  initPkg,
+		inCloud:        initCloud,
+		inDotDir:       initDot,
+		inExcludedRoot: initExcl,
 	}
 
 	var mu sync.Mutex
-	seenInodes := map[inodeKey]bool{}
+	var allHardlinks []hardlinkFile
 	catStats := map[string][3]int64{}
 	for _, c := range categoryOrder {
 		catStats[c] = [3]int64{}
@@ -1121,94 +1180,6 @@ func scanFilesystem(
 		}
 		if len(sampleErrPaths) < 50 {
 			sampleErrPaths = append(sampleErrPaths, p)
-		}
-	}
-
-	recordFileLocked := func(
-		epath, ename string,
-		alloc, logical int64,
-		mt time.Time,
-		insideCache, inCloud, isSysOS bool,
-		watches []watchEntry,
-		artifact *artifactAcc,
-		node *dirNode,
-	) {
-		filesScanned++
-		scannedAlloc += alloc
-		scannedLogic += logical
-
-		node.directAllocated += alloc
-		node.directLogical += logical
-		node.directFiles++
-
-		cat := classifyExtension(ename)
-		cs := catStats[cat]
-		cs[0] += alloc
-		cs[1] += logical
-		cs[2]++
-		catStats[cat] = cs
-
-		mtimeISO, ageDays := formatAge(mt, now)
-		ageKey := ageBucketForDays(ageDays)
-		ab := ageStats[ageKey]
-		ab[0] += alloc
-		ab[1]++
-		ageStats[ageKey] = ab
-
-		for _, w := range watches {
-			w.acc.allocatedBytes += alloc
-			w.acc.logicalBytes += logical
-			w.acc.fileCount++
-			if mt.After(w.acc.newestMtime) {
-				w.acc.newestMtime = mt
-			}
-			if w.bucket != "" {
-				w.acc.children[w.bucket] += alloc
-			}
-		}
-
-		if artifact != nil {
-			artifact.allocatedBytes += alloc
-			artifact.logicalBytes += logical
-			artifact.fileCount++
-			if mt.After(artifact.newestMtime) {
-				artifact.newestMtime = mt
-			}
-		}
-
-		isSparse := isSparseAllocation(logical, alloc)
-		needLargest := alloc > 0 && (largestHeap.Len() < maxTracked || alloc > (*largestHeap)[0].AllocatedBytes)
-		needInstaller := alloc >= config.MinFileBytes && isInstallerName(ename) && !insideCache && !isSysOS
-		needStale := alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !insideCache && !isSysOS && !isWithin(epath, "/Applications")
-		if needLargest || needInstaller || needStale {
-			fe := FileEntry{
-				Path:           epath,
-				AllocatedBytes: alloc,
-				AllocatedHuman: formatBytes(alloc),
-				LogicalBytes:   logical,
-				LogicalHuman:   formatBytes(logical),
-				MtimeISO:       mtimeISO,
-				AgeDays:        ageDays,
-				Category:       cat,
-				IsSparse:       isSparse,
-			}
-			if needLargest {
-				pushBoundedHeap(largestHeap, maxTracked, fe)
-			}
-			if needInstaller {
-				pushBoundedHeap(installerHeap, 25, fe)
-			}
-			if needStale {
-				pushBoundedHeap(staleHeap, 25, fe)
-			}
-		}
-
-		if !config.NoDupes && !insideCache && !inCloud && !isSysOS && alloc >= config.DupeMinBytes && logical >= config.DupeMinBytes {
-			dupeCandidates[logical] = append(dupeCandidates[logical], dupeCandidate{
-				path:    epath,
-				alloc:   alloc,
-				logical: logical,
-			})
 		}
 	}
 
@@ -1318,7 +1289,11 @@ func scanFilesystem(
 									detail:       "Sparsebundle or Time Machine backup bundle on external volume.",
 									inspectCmd:   "ls -lh " + shellQuote(cleanEPath),
 								}
-								matchedAcc = &watchedAcc{spec: spec, children: map[string]int64{}}
+								matchedAcc = &watchedAcc{
+									spec:           spec,
+									children:       map[string]int64{},
+									hardlinkInodes: map[inodeKey]int64{},
+								}
 								newDynWatched = append(newDynWatched, matchedAcc)
 							}
 						}
@@ -1332,7 +1307,11 @@ func scanFilesystem(
 						childExclRoot := item.inExcludedRoot || isExcludedArtifactRoot(cleanEPath, homeDir, target.Kind)
 
 						childArt := item.insideArtifact
-						if childArt == nil && !childInsideCache && !childInCloud && !childIsPkg && !item.inDotDir && !childExclRoot {
+						if childArt != nil {
+							if meta.modTime.After(localArtNewest) {
+								localArtNewest = meta.modTime
+							}
+						} else if !childInsideCache && !childInCloud && !childIsPkg && !item.inDotDir && !childExclRoot {
 							if artKind := detectArtifactKind(ename, cleanEPath, siblingNames, watchedKeys); artKind != "" {
 								childArt = &artifactAcc{
 									path:        cleanEPath,
@@ -1383,6 +1362,8 @@ func scanFilesystem(
 					if meta.nlink > 1 {
 						hardlinks = append(hardlinks, hardlinkFile{
 							key:         inodeKey{dev: meta.dev, ino: meta.ino},
+							nlink:       meta.nlink,
+							isDataless:  meta.isDataless,
 							path:        epath,
 							name:        ename,
 							alloc:       meta.allocatedBytes,
@@ -1510,6 +1491,7 @@ func scanFilesystem(
 				}
 				for _, wd := range localWatchDeltas {
 					wd.acc.allocatedBytes += wd.alloc
+					wd.acc.reclaimableBytes += wd.alloc
 					wd.acc.logicalBytes += wd.logic
 					wd.acc.fileCount += wd.files
 					if wd.newest.After(wd.acc.newestMtime) {
@@ -1517,12 +1499,17 @@ func scanFilesystem(
 					}
 					if wd.bucket != "" {
 						wd.acc.children[wd.bucket] += wd.alloc
+					} else {
+						wd.acc.directBytes += wd.alloc
 					}
 				}
-				if item.insideArtifact != nil && localArtDeltaFiles > 0 {
-					item.insideArtifact.allocatedBytes += localArtDeltaAlloc
-					item.insideArtifact.logicalBytes += localArtDeltaLogic
-					item.insideArtifact.fileCount += localArtDeltaFiles
+				if item.insideArtifact != nil {
+					if localArtDeltaFiles > 0 {
+						item.insideArtifact.allocatedBytes += localArtDeltaAlloc
+						item.insideArtifact.reclaimableBytes += localArtDeltaAlloc
+						item.insideArtifact.logicalBytes += localArtDeltaLogic
+						item.insideArtifact.fileCount += localArtDeltaFiles
+					}
 					if localArtNewest.After(item.insideArtifact.newestMtime) {
 						item.insideArtifact.newestMtime = localArtNewest
 					}
@@ -1548,23 +1535,8 @@ func scanFilesystem(
 				for _, er := range localErrs {
 					recordErr(er.path, er.err)
 				}
-				for _, hl := range hardlinks {
-					if seenInodes[hl.key] {
-						hardlinksDeduped++
-						hardlinkSavedBytes += hl.alloc
-						continue
-					}
-					seenInodes[hl.key] = true
-					if hl.logical >= 4096 && hl.alloc == 0 && hl.inCloud {
-						datalessCount++
-						datalessLogicBytes += hl.logical
-						continue
-					}
-					recordFileLocked(
-						hl.path, hl.name, hl.alloc, hl.logical, hl.modTime,
-						hl.insideCache, hl.inCloud, hl.isSysOS,
-						hl.watches, hl.artifact, hl.node,
-					)
+				if len(hardlinks) > 0 {
+					allHardlinks = append(allHardlinks, hardlinks...)
 				}
 				mu.Unlock()
 
@@ -1573,6 +1545,170 @@ func scanFilesystem(
 		}()
 	}
 	wg.Wait()
+
+	// Deduplicate hardlinked inodes deterministically after the walk so we know
+	// whether every link belongs to a proposed cleanup target before counting savings.
+	if len(allHardlinks) > 0 {
+		byInode := map[inodeKey][]hardlinkFile{}
+		for _, hl := range allHardlinks {
+			byInode[hl.key] = append(byInode[hl.key], hl)
+		}
+		groups := make([][]hardlinkFile, 0, len(byInode))
+		for _, links := range byInode {
+			sort.Slice(links, func(i, j int) bool { return links[i].path < links[j].path })
+			groups = append(groups, links)
+		}
+		sort.Slice(groups, func(i, j int) bool { return groups[i][0].path < groups[j][0].path })
+
+		for _, links := range groups {
+			first := links[0]
+			var maxNlink uint64
+			anyDataless := false
+			anyCache := false
+			anySysOS := false
+			for _, l := range links {
+				if l.nlink > maxNlink {
+					maxNlink = l.nlink
+				}
+				if l.isDataless || (l.alloc == 0 && l.logical >= 4096 && l.inCloud) {
+					anyDataless = true
+				}
+				if l.insideCache {
+					anyCache = true
+				}
+				if l.isSysOS {
+					anySysOS = true
+				}
+			}
+
+			if len(links) > 1 {
+				hardlinksDeduped += int64(len(links) - 1)
+				hardlinkSavedBytes += int64(len(links)-1) * first.alloc
+			}
+			if anyDataless {
+				datalessCount++
+				datalessLogicBytes += first.logical
+				continue
+			}
+
+			filesScanned++
+			scannedAlloc += first.alloc
+			scannedLogic += first.logical
+
+			first.node.directAllocated += first.alloc
+			first.node.directLogical += first.logical
+			first.node.directFiles++
+
+			cat := classifyExtension(first.name)
+			cs := catStats[cat]
+			cs[0] += first.alloc
+			cs[1] += first.logical
+			cs[2]++
+			catStats[cat] = cs
+
+			mtimeISO, ageDays := formatAge(first.modTime, now)
+			ageKey := ageBucketForDays(ageDays)
+			ab := ageStats[ageKey]
+			ab[0] += first.alloc
+			ab[1]++
+			ageStats[ageKey] = ab
+
+			isSparse := isSparseAllocation(first.logical, first.alloc)
+			needLargest := first.alloc > 0 && (largestHeap.Len() < maxTracked || first.alloc > (*largestHeap)[0].AllocatedBytes)
+			needInstaller := first.alloc >= config.MinFileBytes && isInstallerName(first.name) && !anyCache && !anySysOS
+			needStale := first.alloc >= config.MinFileBytes && ageDays >= staleFileMinDays && !anyCache && !anySysOS && !isWithin(first.path, "/Applications")
+			if needLargest || needInstaller || needStale {
+				fe := FileEntry{
+					Path:           first.path,
+					AllocatedBytes: first.alloc,
+					AllocatedHuman: formatBytes(first.alloc),
+					LogicalBytes:   first.logical,
+					LogicalHuman:   formatBytes(first.logical),
+					MtimeISO:       mtimeISO,
+					AgeDays:        ageDays,
+					Category:       cat,
+					IsSparse:       isSparse,
+				}
+				if needLargest {
+					pushBoundedHeap(largestHeap, maxTracked, fe)
+				}
+				if needInstaller {
+					pushBoundedHeap(installerHeap, 25, fe)
+				}
+				if needStale {
+					pushBoundedHeap(staleHeap, 25, fe)
+				}
+			}
+
+			// Hardlinked files (nlink > 1) are excluded from duplicate-file candidates because
+			// removing a single path does not free shared blocks while other links remain.
+
+			accCount := map[*watchedAcc]uint64{}
+			accBuckets := map[*watchedAcc]map[string]bool{}
+			accHasDirect := map[*watchedAcc]bool{}
+			accNewest := map[*watchedAcc]time.Time{}
+			artCount := map[*artifactAcc]uint64{}
+			artNewest := map[*artifactAcc]time.Time{}
+
+			for _, l := range links {
+				for _, w := range l.watches {
+					accCount[w.acc]++
+					if w.bucket != "" {
+						if accBuckets[w.acc] == nil {
+							accBuckets[w.acc] = map[string]bool{}
+						}
+						accBuckets[w.acc][w.bucket] = true
+					} else {
+						accHasDirect[w.acc] = true
+					}
+					if l.modTime.After(accNewest[w.acc]) {
+						accNewest[w.acc] = l.modTime
+					}
+				}
+				if l.artifact != nil {
+					artCount[l.artifact]++
+					if l.modTime.After(artNewest[l.artifact]) {
+						artNewest[l.artifact] = l.modTime
+					}
+				}
+			}
+
+			for acc, cnt := range accCount {
+				acc.allocatedBytes += first.alloc
+				acc.logicalBytes += first.logical
+				acc.fileCount++
+				if accNewest[acc].After(acc.newestMtime) {
+					acc.newestMtime = accNewest[acc]
+				}
+				for b := range accBuckets[acc] {
+					acc.children[b] += first.alloc
+				}
+				if accHasDirect[acc] && len(accBuckets[acc]) == 0 {
+					acc.directBytes += first.alloc
+				}
+				acc.hardlinkInodes[first.key] = first.alloc
+				if cnt >= maxNlink {
+					acc.reclaimableBytes += first.alloc
+				} else {
+					acc.sharedHardlinkBytes += first.alloc
+				}
+			}
+
+			for art, cnt := range artCount {
+				art.allocatedBytes += first.alloc
+				art.logicalBytes += first.logical
+				art.fileCount++
+				if artNewest[art].After(art.newestMtime) {
+					art.newestMtime = artNewest[art]
+				}
+				if cnt >= maxNlink {
+					art.reclaimableBytes += first.alloc
+				} else {
+					art.sharedHardlinkBytes += first.alloc
+				}
+			}
+		}
+	}
 
 	rollupTree(rootNode)
 	for _, dw := range dynWatched {
@@ -1670,7 +1806,7 @@ func fullSHA256(path string) (string, bool) {
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
-func findDuplicateGroups(candidates map[int64][]dupeCandidate, maxGroups int) []DuplicateGroup {
+func findDuplicateGroups(candidates map[int64][]dupeCandidate, maxGroups int, verifiedNonCoW bool) []DuplicateGroup {
 	sizes := make([]int64, 0, len(candidates))
 	for sz, list := range candidates {
 		if len(list) >= 2 {
@@ -1705,33 +1841,45 @@ func findDuplicateGroups(candidates map[int64][]dupeCandidate, maxGroups int) []
 				sort.Slice(dupes, func(i, j int) bool { return dupes[i].path < dupes[j].path })
 				var totalAlloc, maxSingle int64
 				paths := make([]string, 0, len(dupes))
+				pathAllocs := make([]int64, 0, len(dupes))
 				for _, d := range dupes {
 					totalAlloc += d.alloc
 					if d.alloc > maxSingle {
 						maxSingle = d.alloc
 					}
 					paths = append(paths, d.path)
+					pathAllocs = append(pathAllocs, d.alloc)
 				}
-				reclaim := totalAlloc - maxSingle
-				if reclaim <= 0 {
+				estSavings := totalAlloc - maxSingle
+				if estSavings <= 0 {
 					continue
 				}
+				var reclaimPtr *int64
+				reclaimHuman := ""
+				if verifiedNonCoW {
+					reclaimPtr = int64Ptr(estSavings)
+					reclaimHuman = formatBytes(estSavings)
+				}
 				groups = append(groups, DuplicateGroup{
-					SHA256:           digest,
-					FileSizeBytes:    sz,
-					FileSizeHuman:    formatBytes(sz),
-					ReclaimableBytes: reclaim,
-					ReclaimableHuman: formatBytes(reclaim),
-					Count:            len(dupes),
-					Paths:            paths,
+					SHA256:                digest,
+					FileSizeBytes:         sz,
+					FileSizeHuman:         formatBytes(sz),
+					EstimatedSavingsBytes: estSavings,
+					EstimatedSavingsHuman: formatBytes(estSavings),
+					ReclaimableBytes:      reclaimPtr,
+					ReclaimableHuman:      reclaimHuman,
+					SavingsEstimated:      !verifiedNonCoW,
+					Count:                 len(dupes),
+					Paths:                 paths,
+					pathAllocs:            pathAllocs,
 				})
 			}
 		}
 	}
 
 	sort.Slice(groups, func(i, j int) bool {
-		if groups[i].ReclaimableBytes != groups[j].ReclaimableBytes {
-			return groups[i].ReclaimableBytes > groups[j].ReclaimableBytes
+		if groups[i].EstimatedSavingsBytes != groups[j].EstimatedSavingsBytes {
+			return groups[i].EstimatedSavingsBytes > groups[j].EstimatedSavingsBytes
 		}
 		return groups[i].Paths[0] < groups[j].Paths[0]
 	})

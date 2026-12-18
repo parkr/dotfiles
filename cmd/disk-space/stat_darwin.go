@@ -77,6 +77,21 @@ func statFS(path string) (int64, int64, int64, error) {
 	return total, used, freeUser, nil
 }
 
+func statFSType(path string) string {
+	var sfs syscall.Statfs_t
+	if err := syscall.Statfs(path, &sfs); err != nil {
+		return ""
+	}
+	var buf []byte
+	for _, c := range sfs.Fstypename {
+		if c == 0 {
+			break
+		}
+		buf = append(buf, byte(c))
+	}
+	return strings.TrimSpace(string(buf))
+}
+
 func isMountPoint(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "/" {
@@ -153,7 +168,10 @@ func listVolumes(runSystemChecks bool, volumesDir string) []VolumeListing {
 			continue
 		}
 		name := t.name
-		fsType := "unknown"
+		fsType := statFSType(t.statPath)
+		if fsType == "" {
+			fsType = "unknown"
+		}
 		devNode := ""
 		bus := ""
 		var internalPtr *bool
